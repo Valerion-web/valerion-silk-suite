@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import { mock, test } from 'node:test'
 
 const initialPayment = () => ({
@@ -29,7 +30,7 @@ let transactionTail = Promise.resolve()
 
 const matchesPaymentWhere = (payment, where = {}) => {
   if (!payment) return false
-  for (const field of ['id', 'userId', 'storeId', 'provider', 'idempotencyKey', 'orderId']) {
+  for (const field of ['id', 'userId', 'storeId', 'provider', 'providerOrderId', 'providerPaymentId', 'idempotencyKey', 'orderId']) {
     if (where[field] !== undefined && payment[field] !== where[field]) return false
   }
   if (where.id?.not !== undefined && payment.id === where.id.not) return false
@@ -47,6 +48,15 @@ const matchesPaymentWhere = (payment, where = {}) => {
 const findPayment = (where) => (
   [activeState.codPayment, activeState.payment].find((payment) => matchesPaymentWhere(payment, where)) ?? null
 )
+
+const matchesEventWhere = (event, where = {}) => {
+  for (const field of ['id', 'provider', 'providerEventId', 'status', 'processingLeaseToken']) {
+    if (where[field] !== undefined && event[field] !== where[field]) return false
+  }
+  if (where.processingStartedAt?.lt
+    && !(event.processingStartedAt && event.processingStartedAt < where.processingStartedAt.lt)) return false
+  return true
+}
 
 const prismaFacade = {
   payment: {
@@ -91,13 +101,15 @@ const prismaFacade = {
               .some((payment) => payment?.paymentAttemptKey === data.paymentAttemptKey)) {
               throw Object.assign(new Error('Unique payment attempt conflict'), { code: 'P2002' })
             }
-            const payment = { id: 35, ...data }
+            const payment = { id: 35, providerOrderId: null, providerPaymentId: null, ...data }
             activeState.payment = payment
             return payment
           },
-          update: async ({ data }) => {
-            Object.assign(activeState.payment, data)
-            return activeState.payment
+          update: async ({ where, data }) => {
+            const payment = findPayment(where)
+            if (!payment) throw new Error('missing payment')
+            Object.assign(payment, data)
+            return payment
           },
         },
         order: {
@@ -112,11 +124,43 @@ const prismaFacade = {
             }
             const existing = activeState.shipments.find((shipment) => shipment.orderId === args.where.orderId)
             if (existing) return existing
-            const shipment = { id: activeState.shipments.length + 1, ...args.create }
+            const shipment = { id: activeState.shipments.length + 1, status: 'PENDING', ...args.create }
             activeState.shipments.push(shipment)
             return shipment
           },
+          updateMany: async ({ where, data }) => {
+            const shipment = activeState.shipments.find((row) => row.orderId === where.orderId
+              && (!where.status || (Array.isArray(where.status.in)
+                ? where.status.in.includes(row.status)
+                : row.status === where.status))
+              && (where.shiprocketOrderId === undefined || row.shiprocketOrderId === where.shiprocketOrderId)
+              && (where.shiprocketShipmentId === undefined || row.shiprocketShipmentId === where.shiprocketShipmentId))
+            if (!shipment) return { count: 0 }
+            Object.assign(shipment, data)
+            return { count: 1 }
+          },
           order: { findUnique: async () => null },
+        },
+        paymentRefund: {
+          findUnique: async ({ where }) => activeState.refunds.find((row) => row.razorpayRefundId === where.razorpayRefundId) ?? null,
+          findMany: async ({ where }) => activeState.refunds.filter((row) => row.paymentId === where.paymentId
+            && (!where.status || (Array.isArray(where.status.in)
+              ? where.status.in.includes(row.status)
+              : row.status === where.status))).map(({ id, amountPaise }) => ({ id, amountPaise })),
+          create: async ({ data }) => {
+            if (activeState.refunds.some((row) => row.razorpayRefundId === data.razorpayRefundId)) {
+              throw Object.assign(new Error('duplicate refund'), { code: 'P2002' })
+            }
+            const row = { id: activeState.nextRefundId++, ...data }
+            activeState.refunds.push(row)
+            return row
+          },
+          update: async ({ where, data }) => {
+            const row = activeState.refunds.find((refund) => refund.id === where.id)
+            if (!row) throw new Error('missing refund')
+            Object.assign(row, data)
+            return row
+          },
         },
       }
 
@@ -127,12 +171,36 @@ const prismaFacade = {
         activeState.codPayment = snapshot.codPayment
         activeState.ordersFinalized = snapshot.ordersFinalized
         activeState.shipments = snapshot.shipments
+        activeState.refunds = snapshot.refunds
         activeState.rolledBackTransactions += 1
         throw error
       }
     })
     transactionTail = current.catch(() => {})
     return current
+  },
+  paymentWebhookEvent: {
+    create: async ({ data }) => {
+      if (activeState.events.some((event) => event.provider === data.provider && event.providerEventId === data.providerEventId)) {
+        throw Object.assign(new Error('duplicate webhook event'), { code: 'P2002' })
+      }
+      const event = { id: activeState.nextWebhookEventId++, ...data }
+      activeState.events.push(event)
+      return event
+    },
+    findUnique: async ({ where }) => activeState.events.find((event) => (
+      event.provider === where.provider_providerEventId.provider
+      && event.providerEventId === where.provider_providerEventId.providerEventId
+    )) ?? null,
+    updateMany: async ({ where, data }) => {
+      const event = activeState.events.find((candidate) => (
+        matchesEventWhere(candidate, { ...where, OR: undefined })
+        && (!where.OR || where.OR.some((condition) => matchesEventWhere(candidate, condition)))
+      ))
+      if (!event) return { count: 0 }
+      Object.assign(event, data)
+      return { count: 1 }
+    },
   },
 }
 
@@ -193,10 +261,86 @@ mock.module(new URL('../services/razorpayService.js', import.meta.url).href, {
       signatureVerificationCalls += 1
       return signatureValid
     },
+    verifyRazorpayWebhookSignature: ({ rawBody, signature }) => (
+      signature === crypto.createHmac('sha256', 'integration-webhook-secret').update(rawBody).digest('hex')
+    ),
   },
 })
 
 const { createRazorpayOrder, verifyRazorpayPayment } = await import('../controllers/razorpayController.js')
+const { createRazorpayWebhookHandler, createWebhookProcessor } = await import('../controllers/razorpayWebhookController.js')
+
+const invokeCapturedWebhook = async (eventId = 'evt_capture') => {
+  const body = Buffer.from(JSON.stringify({
+    event: 'payment.captured',
+    payload: {
+      payment: {
+        entity: { id: 'pay_test', order_id: 'order_test', amount: 2300, currency: 'INR' },
+      },
+    },
+  }))
+  const signature = crypto.createHmac('sha256', 'integration-webhook-secret').update(body).digest('hex')
+  const response = makeResponse()
+  await createRazorpayWebhookHandler({
+    processor: createWebhookProcessor({ prismaClient: prismaFacade }),
+  })({
+    body,
+    get(name) {
+      return {
+        'x-razorpay-signature': signature,
+        'x-razorpay-event-id': eventId,
+      }[name.toLowerCase()]
+    },
+  }, response)
+  return response
+}
+
+const invokeRefundWebhook = async ({
+  event = 'refund.created',
+  eventId = 'evt_refund',
+  refundId = 'rfnd_test',
+  paymentId = 'pay_test',
+  orderId = 'order_test',
+  refundAmount = 500,
+  paymentAmount = 2300,
+  currency = 'INR',
+  captured = true,
+  validSignature = true,
+} = {}) => {
+  const body = Buffer.from(JSON.stringify({
+    event,
+    payload: {
+      refund: {
+        entity: {
+          id: refundId,
+          payment_id: paymentId,
+          amount: refundAmount,
+          currency,
+          status: event === 'refund.processed' ? 'processed' : event === 'refund.failed' ? 'failed' : 'pending',
+        },
+      },
+      payment: {
+        entity: { id: paymentId, order_id: orderId, amount: paymentAmount, currency, captured },
+      },
+    },
+  }))
+  const signature = validSignature
+    ? crypto.createHmac('sha256', 'integration-webhook-secret').update(body).digest('hex')
+    : 'invalid'
+  const response = makeResponse()
+  await createRazorpayWebhookHandler({
+    processor: createWebhookProcessor({ prismaClient: prismaFacade }),
+  })({
+    body,
+    get(name) {
+      return {
+        'x-razorpay-signature': signature,
+        'x-razorpay-event-id': eventId,
+      }[name.toLowerCase()]
+    },
+  }, response)
+  return response
+}
 
 const makeResponse = () => ({
   statusCode: 200,
@@ -246,6 +390,10 @@ const prepare = ({ failQueue = false, queueFailures = 0, orderCreation = false }
     ordersFinalized: 0,
     shipments: [],
     shipmentQueueCalls: [],
+    events: [],
+    nextWebhookEventId: 1,
+    refunds: [],
+    nextRefundId: 1,
     transactionCalls: 0,
     rolledBackTransactions: 0,
   }
@@ -416,13 +564,140 @@ test('queues one shipment after successful Razorpay order finalization', async (
   assert.equal(response.statusCode, 200)
   assert.equal(activeState.payment.orderId, 44)
   assert.equal(activeState.payment.status, 'AUTHORIZED')
-  assert.deepEqual(activeState.shipments, [{ id: 1, orderId: 44 }])
+  assert.deepEqual(activeState.shipments, [{ id: 1, orderId: 44, status: 'PENDING' }])
   assert.equal(activeState.shipmentQueueCalls.length, 1)
   assert.deepEqual(activeState.shipmentQueueCalls[0], {
     where: { orderId: 44 },
     create: { orderId: 44 },
     update: {},
   })
+})
+
+test('capture webhook before browser verification finalizes one Order and Shipment', async () => {
+  prepare()
+
+  const webhookResponse = await invokeCapturedWebhook('evt_capture_before_browser')
+  const browserResponse = makeResponse()
+  await verifyRazorpayPayment(makeRequest(), browserResponse)
+
+  assert.equal(webhookResponse.statusCode, 200)
+  assert.equal(browserResponse.statusCode, 200)
+  assert.equal(activeState.payment.status, 'CAPTURED')
+  assert.equal(activeState.payment.providerPaymentId, 'pay_test')
+  assert.equal(activeState.payment.orderId, 44)
+  assert.equal(activeState.ordersFinalized, 1)
+  assert.equal(activeState.shipments.length, 1)
+})
+
+test('browser verification before capture webhook finalizes one Order and Shipment', async () => {
+  prepare()
+
+  const browserResponse = makeResponse()
+  await verifyRazorpayPayment(makeRequest(), browserResponse)
+  const webhookResponse = await invokeCapturedWebhook('evt_capture_after_browser')
+
+  assert.equal(browserResponse.statusCode, 200)
+  assert.equal(webhookResponse.statusCode, 200)
+  assert.equal(activeState.payment.status, 'CAPTURED')
+  assert.equal(activeState.payment.orderId, 44)
+  assert.equal(activeState.ordersFinalized, 1)
+  assert.equal(activeState.shipments.length, 1)
+})
+
+test('concurrent browser verification and capture webhook converge idempotently', async () => {
+  prepare()
+  const browserResponse = makeResponse()
+
+  const [webhookResponse] = await Promise.all([
+    invokeCapturedWebhook('evt_capture_concurrent'),
+    verifyRazorpayPayment(makeRequest(), browserResponse),
+  ])
+
+  assert.equal(webhookResponse.statusCode, 200)
+  assert.equal(browserResponse.statusCode, 200)
+  assert.equal(activeState.payment.status, 'CAPTURED')
+  assert.equal(activeState.payment.orderId, 44)
+  assert.equal(activeState.ordersFinalized, 1)
+  assert.equal(activeState.shipments.length, 1)
+})
+
+test('capture before browser verification still preserves a pending refund fulfillment hold', async () => {
+  prepare()
+  const refundResponse = await invokeRefundWebhook({ eventId: 'evt_refund_before_capture', captured: false })
+  const captureResponse = await invokeCapturedWebhook('evt_capture_after_refund')
+  const browserResponse = makeResponse()
+  await verifyRazorpayPayment(makeRequest(), browserResponse)
+
+  assert.equal(refundResponse.statusCode, 200)
+  assert.equal(captureResponse.statusCode, 200)
+  assert.equal(browserResponse.statusCode, 200)
+  assert.equal(activeState.payment.status, 'CAPTURED')
+  assert.equal(activeState.ordersFinalized, 1)
+  assert.equal(activeState.refunds.length, 1)
+  assert.equal(activeState.shipments.length, 1)
+  assert.equal(activeState.shipments[0].status, 'RECONCILIATION_REQUIRED')
+})
+
+test('a full refund before capture prevents later capture from finalizing an order', async () => {
+  prepare()
+  activeState.payment.status = 'AUTHORIZED'
+  activeState.payment.providerPaymentId = 'pay_test'
+  const refundResponse = await invokeRefundWebhook({
+    event: 'refund.processed',
+    eventId: 'evt_full_refund_before_capture',
+    refundAmount: 2300,
+    captured: true,
+  })
+  const captureResponse = await invokeCapturedWebhook('evt_capture_after_full_refund')
+
+  assert.equal(refundResponse.statusCode, 200)
+  assert.equal(captureResponse.statusCode, 200)
+  const captureEvent = await prismaFacade.paymentWebhookEvent.findUnique({
+    where: {
+      provider_providerEventId: {
+        provider: 'RAZORPAY',
+        providerEventId: 'evt_capture_after_full_refund',
+      },
+    },
+  })
+  assert.equal(captureEvent.status, 'REJECTED')
+  assert.equal(captureEvent.rejectionReason, 'FULL_REFUND_PRECEDED_CAPTURE')
+  assert.equal(activeState.payment.status, 'REFUNDED')
+  assert.equal(activeState.ordersFinalized, 0)
+  assert.equal(activeState.shipments.length, 0)
+})
+
+test('partial refund followed by capture holds shipment for reconciliation', async () => {
+  prepare()
+  activeState.payment.status = 'AUTHORIZED'
+  activeState.payment.providerPaymentId = 'pay_test'
+
+  const refundResponse = await invokeRefundWebhook({
+    event: 'refund.processed',
+    eventId: 'evt_partial_before_capture',
+    refundAmount: 500,
+    captured: true,
+  })
+  const captureResponse = await invokeCapturedWebhook('evt_capture_after_partial_refund')
+
+  assert.equal(refundResponse.statusCode, 200)
+  assert.equal(captureResponse.statusCode, 200)
+  assert.equal(activeState.payment.status, 'CAPTURED')
+  assert.equal(activeState.ordersFinalized, 1)
+  assert.equal(activeState.shipments.length, 1)
+  assert.equal(activeState.shipments[0].status, 'RECONCILIATION_REQUIRED')
+})
+
+test('browser-supplied payment status cannot mark an authorization as captured', async () => {
+  prepare()
+  const request = makeRequest()
+  request.body.paymentStatus = 'CAPTURED'
+  const response = makeResponse()
+
+  await verifyRazorpayPayment(request, response)
+
+  assert.equal(response.statusCode, 200)
+  assert.equal(activeState.payment.status, 'AUTHORIZED')
 })
 
 test('rolls back payment and order transaction when shipment queueing fails', async () => {
@@ -466,7 +741,7 @@ test('retry after queue failure finalizes one order and queues one shipment', as
   assert.equal(activeState.payment.orderId, 44)
   assert.equal(activeState.ordersFinalized, 1)
   assert.equal(activeState.shipmentQueueCalls.length, 2)
-  assert.deepEqual(activeState.shipments, [{ id: 1, orderId: 44 }])
+  assert.deepEqual(activeState.shipments, [{ id: 1, orderId: 44, status: 'PENDING' }])
 })
 
 test('does not queue an order when Razorpay verification fails', async () => {

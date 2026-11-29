@@ -63,6 +63,7 @@ model User {
   adminAssignments AdminAssignment[]
   authIdentities AuthIdentity[]
   confirmedShipments   Shipment[]           @relation("ShipmentPackageConfirmedBy")
+  shipmentReconciliationAudits ShipmentReconciliationAudit[] @relation("ShipmentReconciliationActor")
 
   @@index([storeId])
 }
@@ -301,6 +302,7 @@ model Shipment {
   order                   Order                   @relation(fields: [orderId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   orderId                 Int                     @unique
   status                  String                  @default("PENDING")
+  submissionState         String                  @default("NOT_SUBMITTED")
   attemptCount            Int                     @default(0)
   shiprocketOrderId       String?
   shiprocketShipmentId    String?
@@ -332,6 +334,7 @@ model Shipment {
   packageConfirmedById    Int?
   operations              ShipmentOperation[]
   manifestItems           ShipmentManifestItem[]
+  reconciliationAudits    ShipmentReconciliationAudit[]
   trackingEvents          ShipmentTrackingEvent[]
   createdAt               DateTime                @default(now()) @db.Timestamp(3)
   updatedAt               DateTime                @updatedAt @db.Timestamp(3)
@@ -340,6 +343,22 @@ model Shipment {
   @@index([processingStartedAt])
   @@index([packageConfirmedById])
   @@index([awbNormalized])
+}
+
+model ShipmentReconciliationAudit {
+  id                 Int      @id @default(autoincrement())
+  shipment           Shipment @relation(fields: [shipmentId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  shipmentId         Int
+  administrator      User     @relation("ShipmentReconciliationActor", fields: [administratorId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  administratorId    Int
+  attemptCount       Int
+  decision           String
+  reason             String   @db.Text
+  evidenceReference  String   @db.Text
+  createdAt          DateTime @default(now()) @db.Timestamp(3)
+
+  @@index([shipmentId, createdAt])
+  @@index([administratorId, createdAt])
 }
 
 model ShipmentTrackingEvent {
@@ -480,6 +499,13 @@ enum PaymentWebhookEventStatus {
   PROCESSING
   PROCESSED
   FAILED
+  REJECTED
+}
+
+enum PaymentRefundStatus {
+  PENDING
+  PROCESSED
+  FAILED
 }
 
 model Payment {
@@ -506,6 +532,7 @@ model Payment {
   createdAt          DateTime        @default(now())
   updatedAt          DateTime        @updatedAt
   webhookEvents      PaymentWebhookEvent[]
+  refunds            PaymentRefund[]
 
   @@index([userId, storeId])
   @@index([orderId])
@@ -513,6 +540,21 @@ model Payment {
   @@index([userId, storeId, idempotencyKey])
   @@unique([userId, storeId, paymentAttemptKey])
   @@index([codCollectedById])
+}
+
+model PaymentRefund {
+  id               Int                @id @default(autoincrement())
+  payment          Payment            @relation(fields: [paymentId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  paymentId        Int
+  razorpayRefundId String             @unique
+  amountPaise      Int
+  currency         String
+  status           PaymentRefundStatus @default(PENDING)
+  processedAt      DateTime?          @db.Timestamp(3)
+  createdAt        DateTime           @default(now()) @db.Timestamp(3)
+  updatedAt        DateTime           @updatedAt @db.Timestamp(3)
+
+  @@index([paymentId, status])
 }
 
 model PaymentWebhookEvent {
@@ -523,6 +565,7 @@ model PaymentWebhookEvent {
   payment             Payment?                  @relation(fields: [paymentId], references: [id])
   paymentId           Int?
   status              PaymentWebhookEventStatus @default(RECEIVED)
+  rejectionReason     String?
   processingLeaseToken String?                  @unique
   receivedAt          DateTime                  @default(now())
   processingStartedAt DateTime?

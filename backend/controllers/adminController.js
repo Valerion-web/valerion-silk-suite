@@ -10,7 +10,11 @@ import { storeWhere } from '../middleware/storeMiddleware.js'
 import { deleteOrderIfUnshipped } from '../services/orderDeletion.js'
 import { validateShipmentPackageMeasurements } from '../services/shipmentPackageMeasurements.js'
 import { createShipmentOperationsService } from '../services/shipmentOperations.js'
-import { createAdminShipmentOperationsHandler } from '../services/adminShipmentManagement.js'
+import {
+  createAbandonedShipmentWorkerLeaseReleaseHandler,
+  createAdminShipmentOperationsHandler,
+  createAdminShipmentReconciliationHandler,
+} from '../services/adminShipmentManagement.js'
 import { cancelOrderWithCodPayment, createAdminCodCollectionHandler } from '../services/adminCodPaymentLifecycle.js'
 
 const adminRoles = ['SUPER_ADMIN', 'ADMIN', 'BRAND_MANAGER', 'INVENTORY_MANAGER', 'ORDER_MANAGER', 'MARKETING_MANAGER']
@@ -1987,6 +1991,14 @@ export const getAdminShipmentManifestOperations = async (req, res, next) => {
 export const getAdminShipmentOperations = createAdminShipmentOperationsHandler({
   prismaClient: prisma,
   shipmentOperations,
+  storeScope,
+})
+export const reconcileAdminShipment = createAdminShipmentReconciliationHandler({
+  prismaClient: prisma,
+  storeScope,
+})
+export const releaseAbandonedShipmentWorkerLease = createAbandonedShipmentWorkerLeaseReleaseHandler({
+  prismaClient: prisma,
   storeScope,
 })
 

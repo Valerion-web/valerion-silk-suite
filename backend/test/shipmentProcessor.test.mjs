@@ -34,8 +34,10 @@ const validOrder = () => ({
   ],
   payments: [{
     id: 12,
+    orderId: 99,
     provider: 'RAZORPAY',
-    status: 'AUTHORIZED',
+    status: 'CAPTURED',
+    providerOrderId: 'order_test',
     providerPaymentId: 'pay_test',
     amount: 23,
     currency: 'INR',
@@ -66,6 +68,7 @@ const validShipment = () => ({
   id: 5,
   orderId: 99,
   status: 'PENDING',
+  submissionState: 'NOT_SUBMITTED',
   attemptCount: 0,
   nextAttemptAt: new Date(now.getTime() - 1_000),
   processingStartedAt: null,
@@ -83,17 +86,20 @@ const validShipment = () => ({
 const makeHarness = ({
   order = validOrder(),
   shipment = validShipment(),
+  refunds = [],
   response = { order_id: 501, shipment_id: 701, awb_code: 'AWB-1', courier_name: 'Test Courier', tracking_url: 'https://tracking.example.test/1' },
   providerError = null,
   orderLoadError = null,
   lease = leaseToken,
   beforeOutcomeSave = null,
+  beforeProviderRequest = null,
   failOutcomeSaveCalls = [],
 } = {}) => {
-  const state = { order, shipment }
+  const state = { order, shipment, refunds }
   const updateManyCalls = []
   const findUniqueCalls = []
   const providerCalls = []
+  const lockOrder = []
   let outcomeSaveCalls = 0
 
   const applyData = (target, data) => {
@@ -105,6 +111,13 @@ const makeHarness = ({
   }
 
   const prismaClient = {
+    payment: {
+      findFirst: async ({ where }) => state.order.payments.find((payment) => payment.id === where.id) || null,
+    },
+    paymentRefund: {
+      findMany: async ({ where }) => state.refunds.filter((refund) => refund.paymentId === where.paymentId
+        && (Array.isArray(where.status?.in) ? where.status.in.includes(refund.status) : true)),
+    },
     shipment: {
       updateMany: async (args) => {
         updateManyCalls.push(args)
@@ -112,6 +125,7 @@ const makeHarness = ({
         if (Array.isArray(where.status?.in)) {
           const eligible = state.shipment.id === where.id
             && where.status.in.includes(state.shipment.status)
+            && where.submissionState.in.includes(state.shipment.submissionState)
             && state.shipment.nextAttemptAt <= where.nextAttemptAt.lte
             && state.shipment.processingStartedAt === null
             && state.shipment.processingLeaseToken === null
@@ -126,14 +140,34 @@ const makeHarness = ({
           return { count: 1 }
         }
 
+        if (where.submissionState?.in) {
+          const eligible = state.shipment.id === where.id
+            && state.shipment.status === where.status
+            && state.shipment.processingLeaseToken === where.processingLeaseToken
+            && where.submissionState.in.includes(state.shipment.submissionState)
+            && (where.shiprocketOrderId === undefined || state.shipment.shiprocketOrderId === where.shiprocketOrderId)
+            && (where.shiprocketShipmentId === undefined || state.shipment.shiprocketShipmentId === where.shiprocketShipmentId)
+          if (!eligible) return { count: 0 }
+          applyData(state.shipment, args.data)
+          return { count: 1 }
+        }
+
         outcomeSaveCalls += 1
         await beforeOutcomeSave?.({ state, args, saveCall: outcomeSaveCalls })
         if (failOutcomeSaveCalls.includes(outcomeSaveCalls)) {
           throw new Error(`Simulated outcome persistence failure ${outcomeSaveCalls}`)
         }
+        const reconciliationAfterRefund = where.status === 'RECONCILIATION_REQUIRED'
+          && state.shipment.id === where.id
+          && state.shipment.status === 'RECONCILIATION_REQUIRED'
+        if (reconciliationAfterRefund) {
+          applyData(state.shipment, args.data)
+          return { count: 1 }
+        }
         const ownsLease = state.shipment.id === where.id
           && state.shipment.status === where.status
           && state.shipment.processingLeaseToken === where.processingLeaseToken
+          && state.shipment.submissionState === where.submissionState
         if (!ownsLease) return { count: 0 }
         applyData(state.shipment, args.data)
         return { count: 1 }
@@ -141,6 +175,7 @@ const makeHarness = ({
       findUnique: async (args) => {
         findUniqueCalls.push(args)
         if (args.include?.order && orderLoadError) throw orderLoadError
+        if (!args.select && !args.include?.order) return structuredClone(state.shipment)
         if (args.select) {
           const { status, processingStartedAt, processingLeaseToken } = state.shipment
           return { status, processingStartedAt, processingLeaseToken }
@@ -148,10 +183,18 @@ const makeHarness = ({
         return { ...structuredClone(state.shipment), order: structuredClone(state.order) }
       },
     },
+    $queryRaw: async (strings) => {
+      const statement = strings.join(' ')
+      if (statement.includes('FROM "Payment"')) lockOrder.push('Payment')
+      if (statement.includes('FROM "Shipment"')) lockOrder.push('Shipment')
+      return []
+    },
+    $transaction: async (callback) => callback(prismaClient),
   }
 
   const shiprocketClient = {
     createCustomOrder: async (payload) => {
+      await beforeProviderRequest?.({ state, payload })
       providerCalls.push(payload)
       if (providerError) throw providerError
       return response
@@ -166,10 +209,10 @@ const makeHarness = ({
     createLeaseToken: () => lease,
   })
 
-  return { processor, state, updateManyCalls, findUniqueCalls, providerCalls }
+  return { processor, state, updateManyCalls, findUniqueCalls, providerCalls, lockOrder }
 }
 
-test('claims an eligible verified prepaid shipment and records provider IDs and tracking data', async () => {
+test('claims a captured prepaid shipment and records provider IDs and tracking data', async () => {
   const harness = makeHarness()
 
   const result = await harness.processor.processShipment(5)
@@ -190,6 +233,8 @@ test('claims an eligible verified prepaid shipment and records provider IDs and 
   assert.equal(harness.state.shipment.trackingUrl, 'https://tracking.example.test/1')
   assert.equal(harness.state.shipment.processingStartedAt, null)
   assert.equal(harness.state.shipment.processingLeaseToken, null)
+  assert.equal(harness.state.shipment.submissionState, 'CONFIRMED_CREATED')
+  assert.deepEqual(harness.lockOrder, ['Payment', 'Shipment', 'Payment', 'Shipment'])
 })
 
 test('atomically claims with eligibility predicates and saves outcome only with its lease token', async () => {
@@ -201,6 +246,7 @@ test('atomically claims with eligibility predicates and saves outcome only with 
     where: {
       id: 5,
       status: { in: ['PENDING', 'RETRY_SCHEDULED'] },
+      submissionState: { in: ['NOT_SUBMITTED', 'CONFIRMED_ABSENT'] },
       nextAttemptAt: { lte: now },
       processingLeaseToken: null,
       processingStartedAt: null,
@@ -223,7 +269,11 @@ test('atomically claims with eligibility predicates and saves outcome only with 
     id: 5,
     status: 'PROCESSING',
     processingLeaseToken: leaseToken,
+    submissionState: { in: ['NOT_SUBMITTED', 'CONFIRMED_ABSENT'] },
+    shiprocketOrderId: null,
+    shiprocketShipmentId: null,
   })
+  assert.equal(harness.updateManyCalls[1].data.status, 'SUBMISSION_AUTHORIZED')
 })
 
 test('supports a single CAPTURED Razorpay payment as verified prepaid eligibility', async () => {
@@ -235,6 +285,78 @@ test('supports a single CAPTURED Razorpay payment as verified prepaid eligibilit
 
   assert.equal(result.outcome, 'CREATED')
   assert.equal(harness.providerCalls.length, 1)
+})
+
+test('defers an authorized-only payment without calling Shiprocket', async () => {
+  const order = validOrder()
+  order.payments[0].status = 'AUTHORIZED'
+  const harness = makeHarness({ order })
+
+  const result = await harness.processor.processShipment(5)
+
+  assert.equal(result.outcome, 'RETRY_SCHEDULED')
+  assert.match(result.error, /capture is pending/)
+  assert.equal(harness.providerCalls.length, 0)
+  assert.equal(harness.state.shipment.status, 'RETRY_SCHEDULED')
+  assert.equal(harness.state.shipment.nextAttemptAt.getTime(), now.getTime() + 60_000)
+})
+
+test('pending or processed refunds hold prepaid fulfillment for reconciliation', async (t) => {
+  for (const status of ['PENDING', 'PROCESSED']) {
+    await t.test(status, async () => {
+      const harness = makeHarness({
+        refunds: [{ id: 1, paymentId: 12, amountPaise: 500, currency: 'INR', status }],
+      })
+
+      test('refund committed before authorization prevents Shiprocket submission', async () => {
+        const harness = makeHarness({
+          refunds: [{ id: 1, paymentId: 12, amountPaise: 500, currency: 'INR', status: 'PENDING' }],
+        })
+
+        const result = await harness.processor.processShipment(5)
+
+        assert.equal(result.outcome, 'RECONCILIATION_REQUIRED')
+        assert.equal(harness.providerCalls.length, 0)
+        assert.equal(harness.state.shipment.status, 'RECONCILIATION_REQUIRED')
+        assert.equal(harness.state.shipment.submissionState, 'NOT_SUBMITTED')
+        assert.deepEqual(harness.lockOrder, ['Payment', 'Shipment'])
+      })
+
+      const result = await harness.processor.processShipment(5)
+
+      assert.equal(result.outcome, 'RECONCILIATION_REQUIRED')
+      assert.match(result.error, /refund requires manual fulfillment review/)
+      assert.equal(harness.providerCalls.length, 0)
+      assert.equal(harness.state.shipment.status, 'RECONCILIATION_REQUIRED')
+    })
+  }
+})
+
+test('failed refund does not block an otherwise captured prepaid payment', async () => {
+  const harness = makeHarness({
+    refunds: [{ id: 1, paymentId: 12, amountPaise: 500, currency: 'INR', status: 'FAILED' }],
+  })
+
+  const result = await harness.processor.processShipment(5)
+
+  assert.equal(result.outcome, 'CREATED')
+  assert.equal(harness.providerCalls.length, 1)
+})
+
+test('failed and refunded Razorpay payments cannot be shipped', async (t) => {
+  for (const status of ['FAILED', 'REFUNDED']) {
+    await t.test(status, async () => {
+      const order = validOrder()
+      order.payments[0].status = status
+      const harness = makeHarness({ order })
+
+      const result = await harness.processor.processShipment(5)
+
+      assert.equal(result.outcome, 'FAILED')
+      assert.equal(harness.providerCalls.length, 0)
+      assert.equal(harness.state.shipment.status, 'FAILED')
+    })
+  }
 })
 
 test('creates a COD Shiprocket order with the outstanding collection amount and leaves it unpaid', async () => {
@@ -344,11 +466,11 @@ test('rejects invalid COD amount, state, and provider identifiers before submiss
 })
 
 test('rejects missing payment and payments without an accepted verified status', async (t) => {
-  for (const [name, payments] of [
-    ['missing payment', []],
-    ['created payment', [{ ...validOrder().payments[0], status: 'CREATED' }]],
-    ['missing provider payment ID', [{ ...validOrder().payments[0], providerPaymentId: null }]],
-    ['wrong provider', [{ ...validOrder().payments[0], provider: 'OTHER' }]],
+  for (const [name, payments, expectedError] of [
+    ['missing payment', [], /single verified prepaid payment/],
+    ['created payment', [{ ...validOrder().payments[0], status: 'CREATED' }], /captured prepaid payment/],
+    ['missing provider payment ID', [{ ...validOrder().payments[0], providerPaymentId: null }], /single verified prepaid payment/],
+    ['wrong provider', [{ ...validOrder().payments[0], provider: 'OTHER' }], /single verified prepaid payment/],
   ]) {
     await t.test(name, async () => {
       const order = validOrder()
@@ -358,7 +480,7 @@ test('rejects missing payment and payments without an accepted verified status',
       const result = await harness.processor.processShipment(5)
 
       assert.equal(result.outcome, 'FAILED')
-      assert.match(result.error, /single verified prepaid payment/)
+      assert.match(result.error, expectedError)
       assert.equal(harness.providerCalls.length, 0)
       assert.equal(harness.state.shipment.status, 'FAILED')
     })
@@ -560,7 +682,26 @@ test('does not claim a shipment that is already processing', async () => {
   assert.equal(harness.providerCalls.length, 0)
 })
 
-test('retryable provider failures schedule the exponential retry delay', async () => {
+test('a worker crash after submission authorization cannot be automatically reclaimed', async () => {
+  const shipment = validShipment()
+  Object.assign(shipment, {
+    status: 'SUBMISSION_AUTHORIZED',
+    submissionState: 'IN_FLIGHT',
+    processingStartedAt: new Date(now),
+    processingLeaseToken: 'crashed-worker-lease',
+    attemptCount: 1,
+  })
+  const harness = makeHarness({ shipment })
+
+  const result = await harness.processor.processShipment(5)
+
+  assert.deepEqual(result, { outcome: 'ALREADY_CLAIMED', shipmentId: 5 })
+  assert.equal(harness.providerCalls.length, 0)
+  assert.equal(harness.state.shipment.status, 'SUBMISSION_AUTHORIZED')
+  assert.equal(harness.state.shipment.submissionState, 'IN_FLIGHT')
+})
+
+test('Shiprocket HTTP 429 remains unknown and cannot be automatically retried', async () => {
   const shipment = validShipment()
   shipment.attemptCount = 1
   const providerError = Object.assign(new Error('rate limited'), {
@@ -571,10 +712,54 @@ test('retryable provider failures schedule the exponential retry delay', async (
 
   const result = await harness.processor.processShipment(5)
 
+  assert.equal(result.outcome, 'RECONCILIATION_REQUIRED')
+  assert.equal(harness.state.shipment.status, 'RECONCILIATION_REQUIRED')
+  assert.equal(harness.state.shipment.attemptCount, 2)
+  assert.equal(harness.state.shipment.nextAttemptAt.getTime(), validShipment().nextAttemptAt.getTime())
+  assert.equal(harness.state.shipment.processingLeaseToken, null)
+  assert.equal(harness.state.shipment.submissionState, 'UNKNOWN')
+
+  const retryResult = await harness.processor.processShipment(5)
+  assert.deepEqual(retryResult, { outcome: 'INELIGIBLE', shipmentId: 5 })
+  assert.equal(harness.providerCalls.length, 1)
+})
+
+test('confirmed pre-submission authentication failure retains automatic retry behavior', async () => {
+  const shipment = validShipment()
+  shipment.attemptCount = 1
+  const providerError = Object.assign(new Error('authentication unavailable'), {
+    code: 'SHIPROCKET_AUTH_UNAVAILABLE',
+  })
+  const harness = makeHarness({ shipment, providerError })
+
+  const result = await harness.processor.processShipment(5)
+
   assert.equal(result.outcome, 'RETRY_SCHEDULED')
   assert.equal(harness.state.shipment.status, 'RETRY_SCHEDULED')
   assert.equal(harness.state.shipment.attemptCount, 2)
   assert.equal(harness.state.shipment.nextAttemptAt.getTime(), now.getTime() + 120_000)
+  assert.equal(harness.state.shipment.processingLeaseToken, null)
+  assert.equal(harness.state.shipment.submissionState, 'CONFIRMED_ABSENT')
+})
+
+test('a refund failure does not reopen an in-flight shipment until a known-safe provider result settles', async () => {
+  const providerError = Object.assign(new Error('rate limited'), {
+    code: 'SHIPROCKET_REQUEST_FAILED',
+    statusCode: 429,
+  })
+  const harness = makeHarness({
+    providerError,
+    beforeProviderRequest: async ({ state }) => {
+      state.shipment.status = 'RECONCILIATION_REQUIRED'
+      state.shipment.lastError = 'Payment refund requires manual fulfillment review.'
+    },
+  })
+
+  const result = await harness.processor.processShipment(5)
+
+  assert.equal(result.outcome, 'RECONCILIATION_REQUIRED')
+  assert.equal(harness.state.shipment.status, 'RECONCILIATION_REQUIRED')
+  assert.equal(harness.state.shipment.submissionState, 'UNKNOWN')
   assert.equal(harness.state.shipment.processingLeaseToken, null)
 })
 
@@ -588,12 +773,18 @@ test('uncertain provider outcomes require reconciliation instead of automatic re
 
   assert.equal(result.outcome, 'RECONCILIATION_REQUIRED')
   assert.equal(harness.state.shipment.status, 'RECONCILIATION_REQUIRED')
+  assert.equal(harness.state.shipment.submissionState, 'UNKNOWN')
   assert.equal(harness.state.shipment.nextAttemptAt.getTime(), validShipment().nextAttemptAt.getTime())
   assert.equal(harness.state.shipment.processingLeaseToken, null)
+
+  const retryResult = await harness.processor.processShipment(5)
+
+  assert.deepEqual(retryResult, { outcome: 'INELIGIBLE', shipmentId: 5 })
+  assert.equal(harness.providerCalls.length, 1)
 })
 
 test('COD provider retries keep payment pending and uncertain submissions require reconciliation', async (t) => {
-  await t.test('rate limits can retry the same unpaid COD obligation', async () => {
+  await t.test('an HTTP 429 outcome requires reconciliation', async () => {
     const shipment = validShipment()
     shipment.attemptCount = 1
     const providerError = Object.assign(new Error('rate limited'), {
@@ -603,8 +794,24 @@ test('COD provider retries keep payment pending and uncertain submissions requir
     const harness = makeHarness({ order: validCodOrder(), shipment, providerError })
     const result = await harness.processor.processShipment(5)
 
-    assert.equal(result.outcome, 'RETRY_SCHEDULED')
+    assert.equal(result.outcome, 'RECONCILIATION_REQUIRED')
+    assert.equal(harness.state.shipment.submissionState, 'UNKNOWN')
     assert.equal(harness.providerCalls[0].payment_method, 'COD')
+    assert.equal(harness.state.order.payments[0].status, 'PENDING_COLLECTION')
+    assert.equal(harness.state.order.payments[0].providerPaymentId, null)
+  })
+
+  await t.test('pre-submission authentication failure can safely retry the same COD obligation', async () => {
+    const shipment = validShipment()
+    shipment.attemptCount = 1
+    const providerError = Object.assign(new Error('authentication unavailable'), {
+      code: 'SHIPROCKET_AUTH_UNAVAILABLE',
+    })
+    const harness = makeHarness({ order: validCodOrder(), shipment, providerError })
+    const result = await harness.processor.processShipment(5)
+
+    assert.equal(result.outcome, 'RETRY_SCHEDULED')
+    assert.equal(harness.state.shipment.submissionState, 'CONFIRMED_ABSENT')
     assert.equal(harness.state.order.payments[0].status, 'PENDING_COLLECTION')
     assert.equal(harness.state.order.payments[0].providerPaymentId, null)
   })
@@ -681,12 +888,14 @@ test('incomplete provider response enters reconciliation without inventing ident
   assert.deepEqual(result, {
     outcome: 'RECONCILIATION_REQUIRED',
     shipmentId: 5,
+    shiprocketOrderId: '501',
     error: 'SHIPROCKET_RESPONSE_INCOMPLETE',
   })
   assert.equal(harness.providerCalls.length, 1)
   assert.equal(harness.state.shipment.status, 'RECONCILIATION_REQUIRED')
   assert.equal(harness.state.shipment.shiprocketOrderId, '501')
   assert.equal(harness.state.shipment.shiprocketShipmentId, null)
+  assert.equal(harness.state.shipment.submissionState, 'CONFIRMED_CREATED')
   assert.equal(harness.state.shipment.awbCode, undefined)
   assert.equal(harness.state.shipment.courierName, undefined)
   assert.equal(harness.state.shipment.trackingUrl, undefined)
@@ -715,6 +924,51 @@ test('lease lost after provider response does not overwrite another worker shipm
   assert.equal(harness.state.shipment.lastError, 'other worker state')
 })
 
+test('authorization wins first and provider success after refund preserves the refund hold', async () => {
+  const harness = makeHarness({
+    beforeProviderRequest: ({ state }) => {
+      state.refunds.push({ id: 1, paymentId: 12, amountPaise: 2300, currency: 'INR', status: 'PROCESSED' })
+      state.order.payments[0].status = 'REFUNDED'
+      state.shipment.status = 'RECONCILIATION_REQUIRED'
+      state.shipment.lastError = 'Payment refund requires manual fulfillment review.'
+    },
+  })
+
+  const result = await harness.processor.processShipment(5)
+
+  assert.equal(result.outcome, 'RECONCILIATION_REQUIRED')
+  assert.equal(result.shiprocketOrderId, '501')
+  assert.equal(result.shiprocketShipmentId, '701')
+  assert.equal(harness.state.shipment.status, 'RECONCILIATION_REQUIRED')
+  assert.equal(harness.state.shipment.shiprocketOrderId, '501')
+  assert.equal(harness.state.shipment.shiprocketShipmentId, '701')
+  assert.equal(harness.state.shipment.processingLeaseToken, null)
+  assert.equal(harness.state.shipment.submissionState, 'CONFIRMED_CREATED')
+  assert.deepEqual(harness.lockOrder, ['Payment', 'Shipment', 'Payment', 'Shipment'])
+})
+
+test('later processor result cannot overwrite refund reconciliation after provider acceptance', async () => {
+  const harness = makeHarness({
+    beforeProviderRequest: ({ state }) => {
+      state.refunds.push({ id: 1, paymentId: 12, amountPaise: 2300, currency: 'INR', status: 'PROCESSED' })
+      state.order.payments[0].status = 'REFUNDED'
+      state.shipment.status = 'RECONCILIATION_REQUIRED'
+      state.shipment.lastError = 'Payment refund requires manual fulfillment review.'
+    },
+  })
+
+  const first = await harness.processor.processShipment(5)
+  const second = await harness.processor.processShipment(5)
+
+  assert.equal(first.outcome, 'RECONCILIATION_REQUIRED')
+  assert.equal(second.outcome, 'INELIGIBLE')
+  assert.equal(harness.state.shipment.status, 'RECONCILIATION_REQUIRED')
+  assert.equal(harness.state.shipment.lastError, 'Payment refund requires manual fulfillment review.')
+  assert.equal(harness.state.shipment.shiprocketOrderId, '501')
+  assert.equal(harness.state.shipment.shiprocketShipmentId, '701')
+  assert.equal(harness.providerCalls.length, 1)
+})
+
 test('provider response persistence failure enters reconciliation and is not resubmitted', async () => {
   const harness = makeHarness({ failOutcomeSaveCalls: [1] })
 
@@ -724,6 +978,8 @@ test('provider response persistence failure enters reconciliation and is not res
   assert.deepEqual(firstResult, {
     outcome: 'RECONCILIATION_REQUIRED',
     shipmentId: 5,
+    shiprocketOrderId: '501',
+    shiprocketShipmentId: '701',
     error: 'SHIPMENT_SUCCESS_PERSISTENCE_FAILED',
   })
   assert.equal(harness.state.shipment.status, 'RECONCILIATION_REQUIRED')
@@ -734,7 +990,7 @@ test('provider response persistence failure enters reconciliation and is not res
   assert.equal(harness.providerCalls.length, 1)
 })
 
-test('failed reconciliation persistence propagates a marked error and retains the processing lease', async () => {
+test('failed reconciliation persistence propagates a marked error and retains the authorized lease', async () => {
   const harness = makeHarness({ failOutcomeSaveCalls: [1, 2] })
 
   await assert.rejects(
@@ -745,7 +1001,8 @@ test('failed reconciliation persistence propagates a marked error and retains th
     ),
   )
 
-  assert.equal(harness.state.shipment.status, 'PROCESSING')
+  assert.equal(harness.state.shipment.status, 'SUBMISSION_AUTHORIZED')
+  assert.equal(harness.state.shipment.submissionState, 'IN_FLIGHT')
   assert.equal(harness.state.shipment.processingLeaseToken, leaseToken)
   assert.equal(harness.state.shipment.shiprocketOrderId, null)
   assert.equal(harness.state.shipment.shiprocketShipmentId, null)
@@ -754,7 +1011,7 @@ test('failed reconciliation persistence propagates a marked error and retains th
   const secondResult = await harness.processor.processShipment(5)
 
   assert.deepEqual(secondResult, { outcome: 'ALREADY_CLAIMED', shipmentId: 5 })
-  assert.equal(harness.state.shipment.status, 'PROCESSING')
+  assert.equal(harness.state.shipment.status, 'SUBMISSION_AUTHORIZED')
   assert.equal(harness.state.shipment.processingLeaseToken, leaseToken)
   assert.equal(harness.providerCalls.length, 1)
 })

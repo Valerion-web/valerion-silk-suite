@@ -37,8 +37,25 @@ type Manifest = {
 type ShipmentDetails = {
   id: number;
   status: string;
+  submissionState: string;
+  attemptCount: number;
+  submissionInFlight: boolean;
+  canReconcile: boolean;
+  canReleaseAbandonedWorkerLease: boolean;
+  processingStartedAt?: string | null;
+  processingLeaseToken?: string | null;
+  lastError?: string | null;
   shiprocketOrderId?: string | null;
   shiprocketShipmentId?: string | null;
+  reconciliationAudits: Array<{
+    id: number;
+    attemptCount: number;
+    decision: string;
+    reason: string;
+    evidenceReference: string;
+    createdAt: string;
+    administrator: { id: number; name?: string | null; email?: string | null };
+  }>;
   awbCode?: string | null;
   courierName?: string | null;
   trackingStatus?: string | null;
@@ -190,11 +207,15 @@ async function shipmentRequest(path: string, init: RequestInit = {}) {
     );
   }
   if (body?.outcome === "RECONCILIATION_REQUIRED") {
-    toast.error("Provider outcome needs reconciliation before retrying.", { className: "luxury-toast" });
+    toast.error("Provider outcome needs reconciliation before retrying.", {
+      className: "luxury-toast",
+    });
   } else if (body?.outcome === "SUCCEEDED") {
     toast.success("Shipment operation completed.", { className: "luxury-toast" });
   } else if (body?.outcome && !["PROCESSING", "ALREADY_SUCCEEDED"].includes(body.outcome)) {
-    toast.message(`Shipment operation: ${body.outcome.replaceAll("_", " ").toLowerCase()}`, { className: "luxury-toast" });
+    toast.message(`Shipment operation: ${body.outcome.replaceAll("_", " ").toLowerCase()}`, {
+      className: "luxury-toast",
+    });
   }
   return body;
 }
@@ -211,6 +232,15 @@ function ShipmentManagementPanel({
   const [shipment, setShipment] = useState<ShipmentDetails | null>(null);
   const [payment, setPayment] = useState<PaymentDetails | null>(null);
   const [courierId, setCourierId] = useState("");
+  const [reconciliationDecision, setReconciliationDecision] = useState("OUTCOME_UNRESOLVED");
+  const [reconciliationReason, setReconciliationReason] = useState("");
+  const [reconciliationEvidence, setReconciliationEvidence] = useState("");
+  const [providerOrderId, setProviderOrderId] = useState("");
+  const [providerShipmentId, setProviderShipmentId] = useState("");
+  const [leaseReleaseConfirmed, setLeaseReleaseConfirmed] = useState(false);
+  const [leaseReleaseReason, setLeaseReleaseReason] = useState("");
+  const [leaseReleaseEvidence, setLeaseReleaseEvidence] = useState("");
+  const [leaseReleaseNotice, setLeaseReleaseNotice] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -270,7 +300,11 @@ function ShipmentManagementPanel({
       setCollectionNeedsRefresh(false);
       return true;
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Unable to load shipment operations.");
+      setError(
+        requestError instanceof Error
+          ? requestError.message
+          : "Unable to load shipment operations.",
+      );
       return false;
     } finally {
       setLoading(false);
@@ -290,7 +324,110 @@ function ShipmentManagementPanel({
       });
       await refresh();
     } catch (requestError) {
-      toast.error(requestError instanceof Error ? requestError.message : "Shipment operation failed.", { className: "luxury-toast" });
+      toast.error(
+        requestError instanceof Error ? requestError.message : "Shipment operation failed.",
+        { className: "luxury-toast" },
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitReconciliation = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (
+      busy ||
+      !shipment ||
+      shipment.submissionInFlight ||
+      !["SUBMISSION_AUTHORIZED", "RECONCILIATION_REQUIRED"].includes(shipment.status) ||
+      !["IN_FLIGHT", "UNKNOWN", "CONFIRMED_CREATED"].includes(shipment.submissionState)
+    ) {
+      return;
+    }
+
+    const body: Record<string, unknown> = {
+      decision: reconciliationDecision,
+      reason: reconciliationReason,
+      evidenceReference: reconciliationEvidence,
+      expectedStatus: shipment.status,
+      expectedSubmissionState: shipment.submissionState,
+      expectedAttemptCount: shipment.attemptCount,
+    };
+    if (reconciliationDecision === "PROVIDER_ORDER_FOUND") {
+      body.providerOrderId = providerOrderId;
+      if (providerShipmentId.trim()) body.providerShipmentId = providerShipmentId;
+    }
+
+    try {
+      setBusy(true);
+      await shipmentRequest(`/shipments/${shipment.id}/reconciliation`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      setReconciliationReason("");
+      setReconciliationEvidence("");
+      setProviderOrderId("");
+      setProviderShipmentId("");
+      await refresh();
+    } catch (requestError) {
+      toast.error(
+        requestError instanceof Error
+          ? requestError.message
+          : "Unable to record shipment reconciliation.",
+        { className: "luxury-toast" },
+      );
+      await refresh();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitAbandonedLeaseRelease = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (
+      busy ||
+      !shipment ||
+      !shipment.submissionInFlight ||
+      shipment.submissionState !== "IN_FLIGHT" ||
+      !leaseReleaseConfirmed ||
+      !leaseReleaseReason.trim() ||
+      !leaseReleaseEvidence.trim()
+    ) {
+      return;
+    }
+
+    try {
+      setBusy(true);
+      const result = await shipmentRequest(
+        `/shipments/${shipment.id}/release-abandoned-worker-lease`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            action: "RELEASE_ABANDONED_WORKER_LEASE",
+            workersStoppedAndRestartPrevented: leaseReleaseConfirmed,
+            reason: leaseReleaseReason,
+            evidenceReference: leaseReleaseEvidence,
+            expectedStatus: shipment.status,
+            expectedSubmissionState: shipment.submissionState,
+            expectedAttemptCount: shipment.attemptCount,
+            expectedProcessingStartedAt: shipment.processingStartedAt ?? null,
+            expectedProcessingLeaseToken: shipment.processingLeaseToken ?? null,
+          }),
+        },
+      );
+      setLeaseReleaseNotice(result.message);
+      setLeaseReleaseConfirmed(false);
+      setLeaseReleaseReason("");
+      setLeaseReleaseEvidence("");
+      await refresh();
+    } catch (requestError) {
+      toast.error(
+        requestError instanceof Error
+          ? requestError.message
+          : "Unable to release the abandoned worker lease.",
+        { className: "luxury-toast" },
+      );
+      await refresh();
     } finally {
       setBusy(false);
     }
@@ -405,24 +542,43 @@ function ShipmentManagementPanel({
   };
 
   if (loading) {
-    return <section className="rounded-[24px] border border-slate-200 bg-white p-6 text-sm text-[#64748B]">Loading shipment details...</section>;
+    return (
+      <section className="rounded-[24px] border border-slate-200 bg-white p-6 text-sm text-[#64748B]">
+        Loading shipment details...
+      </section>
+    );
   }
   if (error && !shipment) {
     return (
       <section className="rounded-[24px] border border-rose-200 bg-white p-6">
-        <p role="alert" className="text-sm text-rose-700">{error}</p>
-        <button type="button" onClick={() => { setLoading(true); void refresh(); }} className="mt-3 text-sm font-semibold text-[#041E42]">Try again</button>
+        <p role="alert" className="text-sm text-rose-700">
+          {error}
+        </p>
+        <button
+          type="button"
+          onClick={() => {
+            setLoading(true);
+            void refresh();
+          }}
+          className="mt-3 text-sm font-semibold text-[#041E42]"
+        >
+          Try again
+        </button>
       </section>
     );
   }
   if (!shipment) return null;
 
   const manifests = shipment.manifestItems?.map(({ manifest }) => manifest) ?? [];
-  const labelOperation = shipment.operations.find((operation) => operation.operationType === "GENERATE_LABEL");
-  const pickupOperation = shipment.operations.find((operation) => operation.operationType === "REQUEST_PICKUP");
-  const operationNeedsAttention = shipment.operations.some((operation) => (
-    operation.status === "FAILED" || isReconciliationRequired(operation.status)
-  ));
+  const labelOperation = shipment.operations.find(
+    (operation) => operation.operationType === "GENERATE_LABEL",
+  );
+  const pickupOperation = shipment.operations.find(
+    (operation) => operation.operationType === "REQUEST_PICKUP",
+  );
+  const operationNeedsAttention = shipment.operations.some(
+    (operation) => operation.status === "FAILED" || isReconciliationRequired(operation.status),
+  );
 
   return (
     <section className="space-y-5 rounded-[24px] border border-slate-200 bg-white p-6 shadow-[0_20px_60px_-32px_rgba(4,30,66,0.28)]">
@@ -431,12 +587,25 @@ function ShipmentManagementPanel({
           <p className="text-[11px] uppercase tracking-[0.3em] text-[#D4AF37]">Fulfillment</p>
           <h3 className="mt-2 text-xl font-semibold text-[#041E42]">Shipment #{shipment.id}</h3>
         </div>
-        <button type="button" onClick={() => { setLoading(true); void refresh(); }} disabled={busy} className="inline-flex items-center gap-2 rounded-full border border-slate-200 px-3 py-2 text-xs font-semibold text-[#041E42] disabled:opacity-50">
+        <button
+          type="button"
+          onClick={() => {
+            setLoading(true);
+            void refresh();
+          }}
+          disabled={busy}
+          className="inline-flex items-center gap-2 rounded-full border border-slate-200 px-3 py-2 text-xs font-semibold text-[#041E42] disabled:opacity-50"
+        >
           <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" /> Refresh
         </button>
       </div>
 
-      {error && <p role="alert" className="text-sm text-rose-700">{error}</p>}
+      {error && (
+        <p role="alert" className="text-sm text-rose-700">
+          {error}
+        </p>
+      )}
+
       {payment?.provider === "COD" && (
         <section
           className="space-y-4 border-t border-slate-100 pt-5"
@@ -526,7 +695,10 @@ function ShipmentManagementPanel({
       {operationNeedsAttention && (
         <div className="flex gap-3 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
           <AlertTriangle aria-hidden="true" className="h-5 w-5 shrink-0" />
-          <p>One or more provider operations failed or require reconciliation. Do not retry an uncertain submission until it has been checked with the provider.</p>
+          <p>
+            One or more provider operations failed or require reconciliation. Do not retry an
+            uncertain submission until it has been checked with the provider.
+          </p>
         </div>
       )}
 
@@ -640,20 +812,254 @@ function ShipmentManagementPanel({
       </section>
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-        <Info label="Current shipment status" value={shipment.trackingStatus || "No carrier update"} />
+        <Info
+          label="Current shipment status"
+          value={shipment.trackingStatus || "No carrier update"}
+        />
         <Info label="Fulfillment queue status" value={shipment.status || "Not available"} />
+        <Info label="Submission state" value={shipment.submissionState || "Not available"} />
         <Info label="Shiprocket order ID" value={shipment.shiprocketOrderId || "Not created"} />
-        <Info label="Shiprocket shipment ID" value={shipment.shiprocketShipmentId || "Not created"} />
+        <Info
+          label="Shiprocket shipment ID"
+          value={shipment.shiprocketShipmentId || "Not created"}
+        />
         <Info label="AWB" value={shipment.awbCode || "Not assigned"} />
         <Info label="Courier" value={shipment.courierName || "Not assigned"} />
         <Info label="Estimated delivery" value={formatDate(shipment.estimatedDeliveryAt)} />
-        <Info label="Label generation status" value={shipment.labelUrl ? "Generated" : labelOperation?.status || "Not generated"} />
+        <Info
+          label="Label generation status"
+          value={shipment.labelUrl ? "Generated" : labelOperation?.status || "Not generated"}
+        />
         <Info label="Label generated" value={formatDate(shipment.labelGeneratedAt)} />
-        <Info label="Pickup status" value={shipment.pickupRequestedAt ? "Requested" : pickupOperation?.status || "Not requested"} />
+        <Info
+          label="Pickup status"
+          value={
+            shipment.pickupRequestedAt ? "Requested" : pickupOperation?.status || "Not requested"
+          }
+        />
         <Info label="Pickup requested" value={formatDate(shipment.pickupRequestedAt)} />
         <Info label="Estimated pickup" value={formatDate(shipment.pickupEstimatedAt)} />
-        <Info label="Manifest status" value={manifests.length ? manifests.map((manifest) => manifest.status).join(", ") : "Not generated"} />
+        <Info
+          label="Manifest status"
+          value={
+            manifests.length
+              ? manifests.map((manifest) => manifest.status).join(", ")
+              : "Not generated"
+          }
+        />
       </div>
+
+      {shipment.status === "RECONCILIATION_REQUIRED" ||
+      shipment.status === "SUBMISSION_AUTHORIZED" ? (
+        <section
+          className="space-y-4 rounded-2xl border border-amber-200 bg-amber-50 p-4"
+          aria-labelledby="shipment-reconciliation-heading"
+        >
+          <div className="flex items-start gap-3">
+            <AlertTriangle aria-hidden="true" className="h-5 w-5 shrink-0 text-amber-800" />
+            <div>
+              <h4 id="shipment-reconciliation-heading" className="font-semibold text-amber-950">
+                Provider submission reconciliation
+              </h4>
+              <p className="mt-1 text-sm text-amber-900">
+                Submission state: <strong>{shipment.submissionState}</strong>. Attempt{" "}
+                {shipment.attemptCount}. There is no unrestricted retry action.
+              </p>
+              {shipment.lastError && (
+                <p className="mt-1 text-sm text-amber-900">{shipment.lastError}</p>
+              )}
+            </div>
+          </div>
+
+          {shipment.submissionInFlight ? (
+            <>
+              <p role="status" className="text-sm text-amber-950">
+                A submission may still be in flight. Do not release the lease unless all relevant
+                workers are confirmed stopped and prevented from restarting.
+              </p>
+              {shipment.canReleaseAbandonedWorkerLease && shipment.submissionState === "IN_FLIGHT" && (
+                <form
+                  onSubmit={submitAbandonedLeaseRelease}
+                  className="space-y-3 rounded-xl border border-rose-200 bg-white p-4"
+                >
+                  <h5 className="font-semibold text-rose-950">
+                    Release abandoned worker lease — shipment remains blocked
+                  </h5>
+                  <p className="text-sm text-rose-900">
+                    This does not prove Shiprocket rejected the request and does not authorize a
+                    retry. First stop all relevant shipment workers and prevent them from
+                    restarting.
+                  </p>
+                  <label className="flex items-start gap-2 text-sm text-rose-950">
+                    <input
+                      type="checkbox"
+                      checked={leaseReleaseConfirmed}
+                      onChange={(inputEvent) => setLeaseReleaseConfirmed(inputEvent.target.checked)}
+                      disabled={busy}
+                      required
+                      className="mt-1"
+                    />
+                    <span>
+                      I confirm all relevant shipment workers are stopped and prevented from
+                      restarting.
+                    </span>
+                  </label>
+                  <label className="block text-xs font-medium text-[#475569]">
+                    Administrator reason
+                    <textarea
+                      required
+                      maxLength={2000}
+                      value={leaseReleaseReason}
+                      onChange={(inputEvent) => setLeaseReleaseReason(inputEvent.target.value)}
+                      disabled={busy}
+                      rows={2}
+                      className="mt-1 block w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                    />
+                  </label>
+                  <label className="block text-xs font-medium text-[#475569]">
+                    Worker termination evidence reference
+                    <input
+                      required
+                      maxLength={2000}
+                      value={leaseReleaseEvidence}
+                      onChange={(inputEvent) => setLeaseReleaseEvidence(inputEvent.target.value)}
+                      disabled={busy}
+                      placeholder="Host/service record proving worker termination"
+                      className="mt-1 block w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    disabled={
+                      busy ||
+                      !leaseReleaseConfirmed ||
+                      !leaseReleaseReason.trim() ||
+                      !leaseReleaseEvidence.trim()
+                    }
+                    className="rounded-full bg-rose-800 px-4 py-2.5 text-xs font-semibold text-white hover:bg-rose-900 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {busy ? "Releasing lease..." : "Release abandoned worker lease — shipment remains blocked"}
+                  </button>
+                </form>
+              )}
+            </>
+          ) : shipment.canReconcile ? (
+            <form onSubmit={submitReconciliation} className="space-y-3">
+              <label className="block text-xs font-medium text-[#475569]">
+                Reconciliation decision
+                <select
+                  value={reconciliationDecision}
+                  onChange={(inputEvent) => setReconciliationDecision(inputEvent.target.value)}
+                  disabled={busy}
+                  className="mt-1 block w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                >
+                  <option value="PROVIDER_ORDER_FOUND">Provider order found</option>
+                  <option value="PROVIDER_ABSENCE_CONFIRMED">Provider absence confirmed</option>
+                  <option value="OUTCOME_UNRESOLVED">Outcome remains unresolved</option>
+                </select>
+              </label>
+
+              {reconciliationDecision === "PROVIDER_ORDER_FOUND" && (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="block text-xs font-medium text-[#475569]">
+                    Verified Shiprocket order ID
+                    <input
+                      required
+                      maxLength={128}
+                      value={providerOrderId}
+                      onChange={(inputEvent) => setProviderOrderId(inputEvent.target.value)}
+                      disabled={busy}
+                      className="mt-1 block w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                    />
+                  </label>
+                  <label className="block text-xs font-medium text-[#475569]">
+                    Shiprocket shipment ID (if available)
+                    <input
+                      maxLength={128}
+                      value={providerShipmentId}
+                      onChange={(inputEvent) => setProviderShipmentId(inputEvent.target.value)}
+                      disabled={busy}
+                      className="mt-1 block w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                    />
+                  </label>
+                </div>
+              )}
+
+              <label className="block text-xs font-medium text-[#475569]">
+                Reason
+                <textarea
+                  required
+                  maxLength={2000}
+                  value={reconciliationReason}
+                  onChange={(inputEvent) => setReconciliationReason(inputEvent.target.value)}
+                  disabled={busy}
+                  rows={2}
+                  className="mt-1 block w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                />
+              </label>
+              <label className="block text-xs font-medium text-[#475569]">
+                Evidence reference
+                <input
+                  required
+                  maxLength={2000}
+                  value={reconciliationEvidence}
+                  onChange={(inputEvent) => setReconciliationEvidence(inputEvent.target.value)}
+                  disabled={busy}
+                  placeholder="Provider ticket, verified query, or internal evidence reference"
+                  className="mt-1 block w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                />
+              </label>
+              <p className="text-xs text-[#64748B]">
+                Confirming provider absence releases a new attempt only when payment eligibility
+                is valid and no active refund exists. Unknown outcomes remain blocked.
+              </p>
+              <button
+                type="submit"
+                disabled={
+                  busy ||
+                  !reconciliationReason.trim() ||
+                  !reconciliationEvidence.trim() ||
+                  (reconciliationDecision === "PROVIDER_ORDER_FOUND" && !providerOrderId.trim())
+                }
+                className="rounded-full bg-[#041E42] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#072e63] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {busy ? "Recording decision..." : "Record reconciliation decision"}
+              </button>
+            </form>
+          ) : null}
+
+          {leaseReleaseNotice && (
+            <p role="status" className="rounded-xl bg-emerald-50 p-3 text-sm text-emerald-900">
+              {leaseReleaseNotice}
+            </p>
+          )}
+
+          <div>
+            <h5 className="text-sm font-semibold text-[#041E42]">Reconciliation audit history</h5>
+            {shipment.reconciliationAudits.length === 0 ? (
+              <p className="mt-2 text-sm text-[#64748B]">No reconciliation decisions recorded.</p>
+            ) : (
+              <ol className="mt-2 space-y-3">
+                {shipment.reconciliationAudits.map((audit) => (
+                  <li key={audit.id} className="rounded-xl border border-amber-200 bg-white p-3 text-sm">
+                    <p className="font-semibold text-[#041E42]">
+                      {audit.decision.replaceAll("_", " ")} · attempt {audit.attemptCount}
+                    </p>
+                    <p className="mt-1 text-[#475569]">{audit.reason}</p>
+                    <p className="mt-1 text-xs text-[#64748B]">
+                      Evidence: {audit.evidenceReference}
+                    </p>
+                    <p className="mt-1 text-xs text-[#64748B]">
+                      {audit.administrator.name || audit.administrator.email ||
+                        `Administrator #${audit.administrator.id}`} · {formatDate(audit.createdAt)}
+                    </p>
+                  </li>
+                ))}
+              </ol>
+            )}
+          </div>
+        </section>
+      ) : null}
 
       <div className="flex flex-wrap items-end gap-3 border-t border-slate-100 pt-5">
         {!shipment.awbCode && (
@@ -668,20 +1074,43 @@ function ShipmentManagementPanel({
                 className="mt-1 block w-40 rounded-xl border border-slate-200 px-3 py-2 text-sm"
               />
             </label>
-            <ActionButton disabled={busy} onClick={() => {
-              const normalized = courierId.trim();
-              void runOperation(`/shipments/${shipment.id}/awb`, normalized ? { courierId: Number(normalized) } : {});
-            }}>Assign AWB</ActionButton>
+            <ActionButton
+              disabled={busy}
+              onClick={() => {
+                const normalized = courierId.trim();
+                void runOperation(
+                  `/shipments/${shipment.id}/awb`,
+                  normalized ? { courierId: Number(normalized) } : {},
+                );
+              }}
+            >
+              Assign AWB
+            </ActionButton>
           </>
         )}
         {shipment.awbCode && !shipment.labelUrl && (
-          <ActionButton disabled={busy} onClick={() => void runOperation(`/shipments/${shipment.id}/label`)}>Generate label</ActionButton>
+          <ActionButton
+            disabled={busy}
+            onClick={() => void runOperation(`/shipments/${shipment.id}/label`)}
+          >
+            Generate label
+          </ActionButton>
         )}
         {shipment.awbCode && !shipment.pickupRequestedAt && (
-          <ActionButton disabled={busy} onClick={() => void runOperation(`/shipments/${shipment.id}/pickup`)}>Request pickup</ActionButton>
+          <ActionButton
+            disabled={busy}
+            onClick={() => void runOperation(`/shipments/${shipment.id}/pickup`)}
+          >
+            Request pickup
+          </ActionButton>
         )}
         {shipment.pickupRequestedAt && manifests.length === 0 && (
-          <ActionButton disabled={busy} onClick={() => void runOperation("/manifests", { shipmentIds: [shipment.id] })}>Generate manifest</ActionButton>
+          <ActionButton
+            disabled={busy}
+            onClick={() => void runOperation("/manifests", { shipmentIds: [shipment.id] })}
+          >
+            Generate manifest
+          </ActionButton>
         )}
       </div>
 
@@ -702,18 +1131,35 @@ function ShipmentManagementPanel({
                   Manifest #{manifest.id}: {manifest.status}
                 </div>
                 {manifest.status === "GENERATED" && !manifest.printUrl && (
-                  <ActionButton disabled={busy} onClick={() => void runOperation(`/manifests/${manifest.id}/print`)}>Print manifest</ActionButton>
+                  <ActionButton
+                    disabled={busy}
+                    onClick={() => void runOperation(`/manifests/${manifest.id}/print`)}
+                  >
+                    Print manifest
+                  </ActionButton>
                 )}
               </div>
-              {manifest.shiprocketManifestId && <p className="mt-2 text-xs text-[#64748B]">Provider ID: {manifest.shiprocketManifestId}</p>}
-              {manifest.lastErrorMessage && <p className="mt-2 text-sm text-rose-700">{manifest.lastErrorMessage}</p>}
+              {manifest.shiprocketManifestId && (
+                <p className="mt-2 text-xs text-[#64748B]">
+                  Provider ID: {manifest.shiprocketManifestId}
+                </p>
+              )}
+              {manifest.lastErrorMessage && (
+                <p className="mt-2 text-sm text-rose-700">{manifest.lastErrorMessage}</p>
+              )}
               {(manifest.manifestUrl || manifest.printUrl) && (
                 <div className="mt-3 flex flex-wrap gap-4 text-sm">
-                  {manifest.manifestUrl && <DocumentLink href={manifest.manifestUrl} label="Open manifest" />}
-                  {manifest.printUrl && <DocumentLink href={manifest.printUrl} label="Open printed manifest" />}
+                  {manifest.manifestUrl && (
+                    <DocumentLink href={manifest.manifestUrl} label="Open manifest" />
+                  )}
+                  {manifest.printUrl && (
+                    <DocumentLink href={manifest.printUrl} label="Open printed manifest" />
+                  )}
                 </div>
               )}
-              {manifest.operations?.map((operation) => <OperationStatus key={operation.id} operation={operation} />)}
+              {manifest.operations?.map((operation) => (
+                <OperationStatus key={operation.id} operation={operation} />
+              ))}
             </div>
           ))}
         </div>
@@ -725,7 +1171,9 @@ function ShipmentManagementPanel({
           <p className="mt-3 text-sm text-[#64748B]">No shipment operations recorded.</p>
         ) : (
           <div className="mt-3 space-y-3">
-            {shipment.operations.map((operation) => <OperationStatus key={operation.id} operation={operation} />)}
+            {shipment.operations.map((operation) => (
+              <OperationStatus key={operation.id} operation={operation} />
+            ))}
           </div>
         )}
       </div>
@@ -740,8 +1188,12 @@ function ShipmentManagementPanel({
           <ol className="mt-3 space-y-3">
             {shipment.trackingEvents.map((event) => (
               <li key={event.id} className="rounded-2xl border border-slate-100 bg-slate-50 p-4">
-                <p className="font-medium text-[#041E42]">{event.status || event.activity || "Shipment update"}</p>
-                {event.activity && event.activity !== event.status && <p className="mt-1 text-sm text-[#475569]">{event.activity}</p>}
+                <p className="font-medium text-[#041E42]">
+                  {event.status || event.activity || "Shipment update"}
+                </p>
+                {event.activity && event.activity !== event.status && (
+                  <p className="mt-1 text-sm text-[#475569]">{event.activity}</p>
+                )}
                 {event.location && <p className="mt-1 text-sm text-[#475569]">{event.location}</p>}
                 <p className="mt-2 text-xs text-[#64748B]">{formatDate(event.occurredAt)}</p>
               </li>
@@ -756,13 +1208,23 @@ function ShipmentManagementPanel({
 function OperationStatus({ operation }: { operation: Operation }) {
   const attention = operation.status === "FAILED" || isReconciliationRequired(operation.status);
   return (
-    <div className={`mt-2 rounded-xl border p-3 text-xs ${attention ? "border-amber-200 bg-amber-50" : "border-slate-100 bg-slate-50"}`}>
+    <div
+      className={`mt-2 rounded-xl border p-3 text-xs ${attention ? "border-amber-200 bg-amber-50" : "border-slate-100 bg-slate-50"}`}
+    >
       <div className="flex flex-wrap justify-between gap-2">
-        <span className="font-semibold text-[#041E42]">{operation.operationType.replaceAll("_", " ")}</span>
-        <span className={attention ? "font-semibold text-amber-800" : "text-[#475569]"}>{operation.status.replaceAll("_", " ")}</span>
+        <span className="font-semibold text-[#041E42]">
+          {operation.operationType.replaceAll("_", " ")}
+        </span>
+        <span className={attention ? "font-semibold text-amber-800" : "text-[#475569]"}>
+          {operation.status.replaceAll("_", " ")}
+        </span>
       </div>
-      <p className="mt-1 text-[#64748B]">Attempt {operation.attemptCount} · {operation.requestSubmissionStage.replaceAll("_", " ")}</p>
-      {operation.lastErrorMessage && <p className="mt-2 text-rose-700">{operation.lastErrorMessage}</p>}
+      <p className="mt-1 text-[#64748B]">
+        Attempt {operation.attemptCount} · {operation.requestSubmissionStage.replaceAll("_", " ")}
+      </p>
+      {operation.lastErrorMessage && (
+        <p className="mt-2 text-rose-700">{operation.lastErrorMessage}</p>
+      )}
     </div>
   );
 }
@@ -776,12 +1238,39 @@ function Info({ label, value }: { label: string; value: string }) {
   );
 }
 
-function ActionButton({ children, disabled, onClick }: { children: string; disabled: boolean; onClick: () => void }) {
-  return <button type="button" disabled={disabled} onClick={onClick} className="rounded-full bg-[#041E42] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#072e63] disabled:cursor-not-allowed disabled:opacity-50">{children}</button>;
+function ActionButton({
+  children,
+  disabled,
+  onClick,
+}: {
+  children: string;
+  disabled: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      className="rounded-full bg-[#041E42] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#072e63] disabled:cursor-not-allowed disabled:opacity-50"
+    >
+      {children}
+    </button>
+  );
 }
 
 function DocumentLink({ href, label }: { href: string; label: string }) {
-  return <a href={href} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 font-semibold text-[#041E42] underline decoration-[#D4AF37] underline-offset-4">{label}<ExternalLink aria-hidden="true" className="h-3.5 w-3.5" /></a>;
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="inline-flex items-center gap-1 font-semibold text-[#041E42] underline decoration-[#D4AF37] underline-offset-4"
+    >
+      {label}
+      <ExternalLink aria-hidden="true" className="h-3.5 w-3.5" />
+    </a>
+  );
 }
 
 export default ShipmentManagementPanel;

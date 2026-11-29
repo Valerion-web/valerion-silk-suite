@@ -3,6 +3,14 @@ import { shiprocketClient } from './shiprocketService.js'
 import { validateShipmentPackageMeasurements } from './shipmentPackageMeasurements.js'
 
 const CLAIMABLE_STATUSES = ['PENDING', 'RETRY_SCHEDULED']
+const RETRYABLE_SUBMISSION_STATES = ['NOT_SUBMITTED', 'CONFIRMED_ABSENT']
+const VALID_SUBMISSION_STATES = new Set([
+  ...RETRYABLE_SUBMISSION_STATES,
+  'IN_FLIGHT',
+  'UNKNOWN',
+  'CONFIRMED_CREATED',
+])
+const REFUND_RECONCILIATION_MESSAGE = 'Payment refund requires manual fulfillment review.'
 const RETRY_DELAY_BASE_MS = 60_000
 const RETRY_DELAY_MAX_MS = 24 * 60 * 60 * 1000
 const COD_MAX_TOTAL_CENTS = 5_000_000
@@ -10,6 +18,8 @@ const PERSISTENCE_FAILURE_CODE = 'SHIPMENT_SUCCESS_PERSISTENCE_FAILED'
 const MAX_CENTS_REPRESENTATION_ERROR = 1e-7
 
 class ShipmentValidationError extends Error {}
+class PaymentCapturePendingError extends Error {}
+class PaymentRefundReviewError extends Error {}
 
 const nonEmptyString = (value) => typeof value === 'string' && value.trim()
   ? value.trim()
@@ -171,16 +181,19 @@ const paymentForOrder = (order) => {
     return { payment, paymentMethod: 'COD', codAmount: moneyFromCents(collectionCents) }
   }
 
-  const prepaidPayments = paymentRecords.filter((payment) => (
-    payment.provider === 'RAZORPAY'
-    && ['AUTHORIZED', 'CAPTURED'].includes(payment.status)
-    && nonEmptyString(payment.providerPaymentId)
-  ))
-  if (paymentRecords.length !== 1 || prepaidPayments.length !== 1) {
+  if (paymentRecords.length !== 1 || paymentRecords[0].provider !== 'RAZORPAY') {
     throw new ShipmentValidationError('A single verified prepaid payment is required.')
   }
 
-  const payment = prepaidPayments[0]
+  const payment = paymentRecords[0]
+  if (payment.orderId !== order.id
+    || !nonEmptyString(payment.providerOrderId)
+    || !nonEmptyString(payment.providerPaymentId)) {
+    throw new ShipmentValidationError('A single verified prepaid payment is required.')
+  }
+  if (payment.refunds?.some((refund) => ['PENDING', 'PROCESSED'].includes(refund.status))) {
+    throw new PaymentRefundReviewError('Payment refund requires manual fulfillment review.')
+  }
   const orderTotalCents = moneyInCents(order.totalPrice, 'order total')
   const paymentAmountCents = moneyInCents(payment.amount, 'payment amount')
   if (
@@ -190,6 +203,12 @@ const paymentForOrder = (order) => {
     || order.currency !== 'INR'
   ) {
     throw new ShipmentValidationError('Stored payment details do not match the order total and currency.')
+  }
+  if (payment.status === 'AUTHORIZED') {
+    throw new PaymentCapturePendingError('Payment capture is pending; shipment will be retried.')
+  }
+  if (payment.status !== 'CAPTURED') {
+    throw new ShipmentValidationError('A captured prepaid payment is required.')
   }
   return { payment, paymentMethod: 'Prepaid' }
 }
@@ -334,10 +353,8 @@ const classifyProviderFailure = (error) => {
     && error.statusCode >= 400
     && error.statusCode < 500
     && error.statusCode !== 408
+    && error.statusCode !== 429
   ) {
-    if (error.statusCode === 429) {
-      return { status: 'RETRY_SCHEDULED', message: 'Shiprocket rate-limited the order before accepting it.' }
-    }
     return { status: 'FAILED', message: `Shiprocket rejected the order (HTTP ${error.statusCode}).` }
   }
   return {
@@ -365,7 +382,12 @@ export const createShipmentProcessor = ({
 
   const saveOutcome = async (database, shipmentId, leaseToken, data) => {
     const update = await database.shipment.updateMany({
-      where: { id: shipmentId, status: 'PROCESSING', processingLeaseToken: leaseToken },
+      where: {
+        id: shipmentId,
+        status: 'PROCESSING',
+        processingLeaseToken: leaseToken,
+        submissionState: { in: RETRYABLE_SUBMISSION_STATES },
+      },
       data: {
         ...data,
         processingStartedAt: null,
@@ -375,20 +397,272 @@ export const createShipmentProcessor = ({
     return update.count === 1
   }
 
-  const failSafely = async (database, shipment, leaseToken, error) => {
+  const lockPaymentThenShipment = async (transaction, paymentId, shipmentId) => {
+    await transaction.$queryRaw`SELECT "id" FROM "Payment" WHERE "id" = ${paymentId} FOR UPDATE`
+    await transaction.$queryRaw`SELECT "id" FROM "Shipment" WHERE "id" = ${shipmentId} FOR UPDATE`
+  }
+
+  const authorizeSubmission = async (database, shipment, payment, leaseToken) => database.$transaction(async (transaction) => {
+    await lockPaymentThenShipment(transaction, payment.id, shipment.id)
+
+    const currentPayment = await transaction.payment.findFirst({ where: { id: payment.id } })
+    const currentShipment = await transaction.shipment.findUnique({ where: { id: shipment.id } })
+    if (!currentPayment || !currentShipment) {
+      return { authorized: false, outcome: 'LEASE_LOST' }
+    }
+
+    const paymentIsEligible = payment.provider === 'RAZORPAY'
+      ? currentPayment.provider === 'RAZORPAY'
+        && currentPayment.status === 'CAPTURED'
+        && currentPayment.orderId === payment.orderId
+        && currentPayment.providerOrderId === payment.providerOrderId
+        && currentPayment.providerPaymentId === payment.providerPaymentId
+      : currentPayment.provider === 'COD'
+        && currentPayment.status === 'PENDING_COLLECTION'
+        && currentPayment.orderId === payment.orderId
+        && !currentPayment.providerOrderId
+        && !currentPayment.providerPaymentId
+        && !currentPayment.providerSignature
+
+    const activeRefunds = payment.provider === 'RAZORPAY'
+      ? await transaction.paymentRefund.findMany({
+        where: { paymentId: payment.id, status: { in: ['PENDING', 'PROCESSED'] } },
+        select: { id: true },
+      })
+      : []
+    const ownsClaim = currentShipment.status === 'PROCESSING'
+      && currentShipment.processingLeaseToken === leaseToken
+      && RETRYABLE_SUBMISSION_STATES.includes(currentShipment.submissionState)
+      && !currentShipment.shiprocketOrderId
+      && !currentShipment.shiprocketShipmentId
+    if (!ownsClaim) return { authorized: false, outcome: 'LEASE_LOST' }
+
+    if (!paymentIsEligible || activeRefunds.length > 0) {
+      const message = activeRefunds.length > 0
+        ? REFUND_RECONCILIATION_MESSAGE
+        : 'Payment eligibility changed before shipment submission.'
+      const held = await transaction.shipment.updateMany({
+        where: {
+          id: shipment.id,
+          status: 'PROCESSING',
+          processingLeaseToken: leaseToken,
+          submissionState: { in: RETRYABLE_SUBMISSION_STATES },
+        },
+        data: {
+          status: 'RECONCILIATION_REQUIRED',
+          lastError: message,
+          processingStartedAt: null,
+          processingLeaseToken: null,
+        },
+      })
+      return held.count === 1
+        ? { authorized: false, outcome: 'RECONCILIATION_REQUIRED', error: message }
+        : { authorized: false, outcome: 'LEASE_LOST' }
+    }
+
+    const authorized = await transaction.shipment.updateMany({
+      where: {
+        id: shipment.id,
+        status: 'PROCESSING',
+        processingLeaseToken: leaseToken,
+        submissionState: { in: RETRYABLE_SUBMISSION_STATES },
+        shiprocketOrderId: null,
+        shiprocketShipmentId: null,
+      },
+      data: {
+        status: 'SUBMISSION_AUTHORIZED',
+        submissionState: 'IN_FLIGHT',
+      },
+    })
+    return authorized.count === 1
+      ? { authorized: true }
+      : { authorized: false, outcome: 'LEASE_LOST' }
+  })
+
+  const persistProviderFailure = async (database, shipment, payment, leaseToken, error) => {
     const now = clock()
     const details = classifyProviderFailure(error)
-    const data = {
-      status: details.status,
-      lastError: details.message,
+    return database.$transaction(async (transaction) => {
+      await lockPaymentThenShipment(transaction, payment.id, shipment.id)
+      const currentPayment = await transaction.payment.findFirst({ where: { id: payment.id } })
+      const currentShipment = await transaction.shipment.findUnique({ where: { id: shipment.id } })
+      if (!currentPayment || !currentShipment
+        || currentShipment.processingLeaseToken !== leaseToken
+        || !['SUBMISSION_AUTHORIZED', 'RECONCILIATION_REQUIRED'].includes(currentShipment.status)
+        || currentShipment.submissionState !== 'IN_FLIGHT') {
+        return { outcome: 'LEASE_LOST', shipmentId: shipment.id }
+      }
+
+      const activeRefunds = payment.provider === 'RAZORPAY'
+        ? await transaction.paymentRefund.findMany({
+          where: { paymentId: payment.id, status: { in: ['PENDING', 'PROCESSED'] } },
+          select: { id: true },
+        })
+        : []
+      const knownAbsent = details.status !== 'RECONCILIATION_REQUIRED'
+      const refundHold = activeRefunds.length > 0
+        || currentPayment.status === 'REFUNDED'
+        || (!knownAbsent && currentShipment.lastError === REFUND_RECONCILIATION_MESSAGE)
+      const data = {
+        status: refundHold ? 'RECONCILIATION_REQUIRED' : details.status,
+        submissionState: knownAbsent ? 'CONFIRMED_ABSENT' : 'UNKNOWN',
+        processingStartedAt: null,
+        processingLeaseToken: null,
+        lastError: refundHold ? currentShipment.lastError || REFUND_RECONCILIATION_MESSAGE : details.message,
+      }
+      if (details.status === 'RETRY_SCHEDULED' && !refundHold) {
+        data.nextAttemptAt = new Date(now.getTime() + retryDelay(shipment.attemptCount))
+      }
+      const saved = await transaction.shipment.updateMany({
+        where: {
+          id: shipment.id,
+          status: currentShipment.status,
+          processingLeaseToken: leaseToken,
+          submissionState: 'IN_FLIGHT',
+        },
+        data,
+      })
+      if (saved.count !== 1) return { outcome: 'LEASE_LOST', shipmentId: shipment.id }
+      return {
+        outcome: data.status,
+        shipmentId: shipment.id,
+        error: data.lastError,
+      }
+    })
+  }
+
+  const persistProviderResponse = async (database, shipment, payment, leaseToken, response) => {
+    const validResponse = response && typeof response === 'object' && !Array.isArray(response)
+    const providerOrderId = validResponse ? identifier(response.order_id) : null
+    const providerShipmentId = validResponse ? identifier(response.shipment_id) : null
+    const completeResponse = Boolean(providerOrderId && providerShipmentId)
+    const now = clock()
+
+    try {
+      return await database.$transaction(async (transaction) => {
+      await lockPaymentThenShipment(transaction, payment.id, shipment.id)
+      const currentPayment = await transaction.payment.findFirst({ where: { id: payment.id } })
+      const currentShipment = await transaction.shipment.findUnique({ where: { id: shipment.id } })
+      if (!currentPayment || !currentShipment
+        || currentShipment.processingLeaseToken !== leaseToken
+        || !['SUBMISSION_AUTHORIZED', 'RECONCILIATION_REQUIRED'].includes(currentShipment.status)
+        || currentShipment.submissionState !== 'IN_FLIGHT') {
+        return { outcome: 'LEASE_LOST', shipmentId: shipment.id }
+      }
+
+      const activeRefunds = payment.provider === 'RAZORPAY'
+        ? await transaction.paymentRefund.findMany({
+          where: { paymentId: payment.id, status: { in: ['PENDING', 'PROCESSED'] } },
+          select: { id: true },
+        })
+        : []
+      const refundHold = activeRefunds.length > 0
+        || currentPayment.status === 'REFUNDED'
+      const otherReconciliation = currentShipment.status === 'RECONCILIATION_REQUIRED'
+        && currentShipment.lastError !== REFUND_RECONCILIATION_MESSAGE
+      const accepted = Boolean(providerOrderId)
+      const keepReconciliation = refundHold || otherReconciliation
+      const nextStatus = keepReconciliation || !completeResponse
+        ? 'RECONCILIATION_REQUIRED'
+        : 'CREATED'
+      const data = {
+        status: nextStatus,
+        submissionState: accepted ? 'CONFIRMED_CREATED' : 'UNKNOWN',
+        processingStartedAt: null,
+        processingLeaseToken: null,
+        lastError: keepReconciliation
+          ? currentShipment.lastError || REFUND_RECONCILIATION_MESSAGE
+          : completeResponse ? null : 'SHIPROCKET_RESPONSE_INCOMPLETE',
+      }
+      if (providerOrderId) data.shiprocketOrderId = providerOrderId
+      if (providerShipmentId) data.shiprocketShipmentId = providerShipmentId
+      if (completeResponse) {
+        const awbCode = nonEmptyString(response.awb_code)
+        const courierName = nonEmptyString(response.courier_name)
+        const trackingUrl = nonEmptyString(response.tracking_url)
+        if (awbCode) {
+          data.awbCode = awbCode
+          data.awbNormalized = awbCode.replace(/\s+/g, '').toUpperCase()
+        }
+        if (courierName) data.courierName = courierName
+        if (trackingUrl) data.trackingUrl = trackingUrl
+      }
+
+      const saved = await transaction.shipment.updateMany({
+        where: {
+          id: shipment.id,
+          status: currentShipment.status,
+          processingLeaseToken: leaseToken,
+          submissionState: 'IN_FLIGHT',
+        },
+        data,
+      })
+      if (saved.count !== 1) return { outcome: 'LEASE_LOST', shipmentId: shipment.id }
+      return completeResponse && !keepReconciliation
+        ? {
+            outcome: 'CREATED',
+            shipmentId: shipment.id,
+            shiprocketOrderId: providerOrderId,
+            shiprocketShipmentId: providerShipmentId,
+            paymentId: payment.id,
+          }
+        : {
+            outcome: 'RECONCILIATION_REQUIRED',
+            shipmentId: shipment.id,
+            ...(providerOrderId ? { shiprocketOrderId: providerOrderId } : {}),
+            ...(providerShipmentId ? { shiprocketShipmentId: providerShipmentId } : {}),
+            error: data.lastError,
+          }
+      })
+    } catch (error) {
+      try {
+        return await database.$transaction(async (transaction) => {
+          await lockPaymentThenShipment(transaction, payment.id, shipment.id)
+          const currentShipment = await transaction.shipment.findUnique({ where: { id: shipment.id } })
+          if (!currentShipment
+            || currentShipment.processingLeaseToken !== leaseToken
+            || !['SUBMISSION_AUTHORIZED', 'RECONCILIATION_REQUIRED'].includes(currentShipment.status)
+            || currentShipment.submissionState !== 'IN_FLIGHT') {
+            return { outcome: 'LEASE_LOST', shipmentId: shipment.id }
+          }
+          const recoveryData = {
+            status: 'RECONCILIATION_REQUIRED',
+            submissionState: providerOrderId ? 'CONFIRMED_CREATED' : 'UNKNOWN',
+            processingStartedAt: null,
+            processingLeaseToken: null,
+            lastError: currentShipment.status === 'RECONCILIATION_REQUIRED'
+              ? currentShipment.lastError
+              : PERSISTENCE_FAILURE_CODE,
+          }
+          if (providerOrderId) recoveryData.shiprocketOrderId = providerOrderId
+          if (providerShipmentId) recoveryData.shiprocketShipmentId = providerShipmentId
+          const recovered = await transaction.shipment.updateMany({
+            where: {
+              id: shipment.id,
+              status: currentShipment.status,
+              processingLeaseToken: leaseToken,
+              submissionState: 'IN_FLIGHT',
+            },
+            data: recoveryData,
+          })
+          if (recovered.count !== 1) return { outcome: 'LEASE_LOST', shipmentId: shipment.id }
+          return {
+            outcome: 'RECONCILIATION_REQUIRED',
+            shipmentId: shipment.id,
+            ...(providerOrderId ? { shiprocketOrderId: providerOrderId } : {}),
+            ...(providerShipmentId ? { shiprocketShipmentId: providerShipmentId } : {}),
+            error: recoveryData.lastError || PERSISTENCE_FAILURE_CODE,
+          }
+        })
+      } catch (fallbackError) {
+        const persistenceError = new Error(
+          'Provider acceptance requires shipment reconciliation; persistence failed.',
+          { cause: new AggregateError([error, fallbackError], 'Provider result persistence attempts failed') },
+        )
+        persistenceError.code = PERSISTENCE_FAILURE_CODE
+        throw persistenceError
+      }
     }
-    if (details.status === 'RETRY_SCHEDULED') {
-      data.nextAttemptAt = new Date(now.getTime() + retryDelay(shipment.attemptCount))
-    }
-    const saved = await saveOutcome(database, shipment.id, leaseToken, data)
-    return saved
-      ? { outcome: details.status, shipmentId: shipment.id, error: details.message }
-      : { outcome: 'LEASE_LOST', shipmentId: shipment.id }
   }
 
   const processShipment = async (shipmentId) => {
@@ -403,6 +677,7 @@ export const createShipmentProcessor = ({
       where: {
         id: shipmentId,
         status: { in: CLAIMABLE_STATUSES },
+        submissionState: { in: RETRYABLE_SUBMISSION_STATES },
         nextAttemptAt: { lte: now },
         processingLeaseToken: null,
         processingStartedAt: null,
@@ -445,7 +720,7 @@ export const createShipmentProcessor = ({
                 include: { product: true, variant: true },
                 orderBy: { id: 'asc' },
               },
-              payments: true,
+              payments: { include: { refunds: true } },
               user: { select: { email: true } },
             },
           },
@@ -472,10 +747,13 @@ export const createShipmentProcessor = ({
         : { outcome: 'LEASE_LOST', shipmentId }
     }
 
-    if (shipment.shiprocketOrderId || shipment.shiprocketShipmentId) {
+    if (!VALID_SUBMISSION_STATES.has(shipment.submissionState)
+      || !RETRYABLE_SUBMISSION_STATES.includes(shipment.submissionState)
+      || shipment.shiprocketOrderId || shipment.shiprocketShipmentId) {
       const message = 'Existing Shiprocket identifiers require reconciliation before another submission.'
       const saved = await saveOutcome(database, shipmentId, leaseToken, {
         status: 'RECONCILIATION_REQUIRED',
+        submissionState: 'CONFIRMED_CREATED',
         lastError: message,
       })
       return saved
@@ -487,6 +765,25 @@ export const createShipmentProcessor = ({
     try {
       builtOrder = buildCustomOrder(shipment.order, shipment, env)
     } catch (error) {
+      if (error instanceof PaymentCapturePendingError) {
+        const saved = await saveOutcome(database, shipmentId, leaseToken, {
+          status: 'RETRY_SCHEDULED',
+          nextAttemptAt: new Date(clock().getTime() + RETRY_DELAY_BASE_MS),
+          lastError: error.message,
+        })
+        return saved
+          ? { outcome: 'RETRY_SCHEDULED', shipmentId, error: error.message }
+          : { outcome: 'LEASE_LOST', shipmentId }
+      }
+      if (error instanceof PaymentRefundReviewError) {
+        const saved = await saveOutcome(database, shipmentId, leaseToken, {
+          status: 'RECONCILIATION_REQUIRED',
+          lastError: error.message,
+        })
+        return saved
+          ? { outcome: 'RECONCILIATION_REQUIRED', shipmentId, error: error.message }
+          : { outcome: 'LEASE_LOST', shipmentId }
+      }
       if (!(error instanceof ShipmentValidationError)) throw error
       const saved = await saveOutcome(database, shipmentId, leaseToken, {
         status: 'FAILED',
@@ -497,68 +794,22 @@ export const createShipmentProcessor = ({
         : { outcome: 'LEASE_LOST', shipmentId }
     }
 
+    const authorization = await authorizeSubmission(database, shipment, builtOrder.payment, leaseToken)
+    if (!authorization.authorized) {
+      return {
+        outcome: authorization.outcome || 'LEASE_LOST',
+        shipmentId,
+        ...(authorization.error ? { error: authorization.error } : {}),
+      }
+    }
+
     let response
     try {
       response = await client.createCustomOrder(builtOrder.payload)
     } catch (error) {
-      return failSafely(database, shipment, leaseToken, error)
+      return persistProviderFailure(database, shipment, builtOrder.payment, leaseToken, error)
     }
-
-    const validResponse = response && typeof response === 'object' && !Array.isArray(response)
-    const providerOrderId = validResponse ? identifier(response.order_id) : null
-    const providerShipmentId = validResponse ? identifier(response.shipment_id) : null
-    const completeResponse = Boolean(providerOrderId && providerShipmentId)
-    const data = {
-      status: completeResponse ? 'CREATED' : 'RECONCILIATION_REQUIRED',
-      lastError: completeResponse ? null : 'SHIPROCKET_RESPONSE_INCOMPLETE',
-    }
-    if (providerOrderId) data.shiprocketOrderId = providerOrderId
-    if (providerShipmentId) data.shiprocketShipmentId = providerShipmentId
-    if (completeResponse) {
-      const awbCode = nonEmptyString(response.awb_code)
-      const courierName = nonEmptyString(response.courier_name)
-      const trackingUrl = nonEmptyString(response.tracking_url)
-      if (awbCode) {
-        data.awbCode = awbCode
-        data.awbNormalized = awbCode.replace(/\s+/g, '').toUpperCase()
-      }
-      if (courierName) data.courierName = courierName
-      if (trackingUrl) data.trackingUrl = trackingUrl
-    }
-
-    let saved
-    try {
-      saved = await saveOutcome(database, shipmentId, leaseToken, data)
-    } catch {
-      const reconciliation = {
-        status: 'RECONCILIATION_REQUIRED',
-        lastError: PERSISTENCE_FAILURE_CODE,
-      }
-      if (providerOrderId) reconciliation.shiprocketOrderId = providerOrderId
-      if (providerShipmentId) reconciliation.shiprocketShipmentId = providerShipmentId
-
-      // PROCESSING is never reclaimed automatically; recovery requires controlled provider reconciliation.
-      try {
-        saved = await saveOutcome(database, shipmentId, leaseToken, reconciliation)
-      } catch {
-        const error = new Error('Provider acceptance requires shipment reconciliation; persistence failed.')
-        error.code = PERSISTENCE_FAILURE_CODE
-        throw error
-      }
-      if (saved) return { outcome: 'RECONCILIATION_REQUIRED', shipmentId, error: PERSISTENCE_FAILURE_CODE }
-      return { outcome: 'LEASE_LOST', shipmentId }
-    }
-
-    if (!saved) return { outcome: 'LEASE_LOST', shipmentId }
-    return completeResponse
-      ? {
-          outcome: 'CREATED',
-          shipmentId,
-          shiprocketOrderId: providerOrderId,
-          shiprocketShipmentId: providerShipmentId,
-          paymentId: builtOrder.payment.id,
-        }
-      : { outcome: 'RECONCILIATION_REQUIRED', shipmentId, error: 'SHIPROCKET_RESPONSE_INCOMPLETE' }
+    return persistProviderResponse(database, shipment, builtOrder.payment, leaseToken, response)
   }
 
   return Object.freeze({ processShipment })

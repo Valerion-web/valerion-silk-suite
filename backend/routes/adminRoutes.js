@@ -55,6 +55,8 @@ import {
   printAdminShipmentManifest,
   getAdminShipmentManifestOperations,
   getAdminShipmentOperations,
+  reconcileAdminShipment,
+  releaseAbandonedShipmentWorkerLease,
 } from '../controllers/adminController.js'
 
 const router = express.Router()
@@ -100,6 +102,18 @@ router.put(
   confirmAdminShipmentPackage,
 )
 router.get('/shipments/:id/operations', requireCapability('orders'), requireConcreteStore, getAdminShipmentOperations)
+router.post(
+  '/shipments/:id/reconciliation',
+  requireSuperAdmin,
+  requireConcreteStore,
+  reconcileAdminShipment,
+)
+router.post(
+  '/shipments/:id/release-abandoned-worker-lease',
+  requireSuperAdmin,
+  requireConcreteStore,
+  releaseAbandonedShipmentWorkerLease,
+)
 router.post('/shipments/:id/awb', requireCapability('orders'), requireConcreteStore, assignAdminShipmentAwb)
 router.post('/shipments/:id/label', requireCapability('orders'), requireConcreteStore, generateAdminShipmentLabel)
 router.post('/shipments/:id/pickup', requireCapability('orders'), requireConcreteStore, requestAdminShipmentPickup)

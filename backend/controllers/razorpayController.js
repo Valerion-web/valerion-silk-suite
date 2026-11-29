@@ -320,6 +320,8 @@ export const verifyRazorpayPayment = async (req, res) => {
 
   try {
     const result = await prisma.$transaction(async (tx) => {
+      await lockCustomerCheckout(tx, req)
+      await tx.$queryRaw`SELECT "id" FROM "Payment" WHERE "id" = ${localPaymentId} FOR UPDATE`
       const currentPayment = await tx.payment.findFirst({ where: { id: localPaymentId, userId: req.user.id, storeId: req.store.id } })
       if (!currentPayment || currentPayment.provider !== 'RAZORPAY' || currentPayment.providerOrderId !== razorpayOrderId) throw Object.assign(new Error('Payment verification failed'), { statusCode: 404 })
       if (currentPayment.orderId) {
