@@ -2,6 +2,9 @@
 import { useNavigate, useParams } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import { toast } from "sonner";
+import { adminApiFetch } from "@/lib/admin-api";
+import { resolveAssetUrl } from "@/lib/api";
+import { useAdminContext } from "@/lib/admin-context";
 import Modal from "@/components/admin/ui/Modal";
 import {
   Search,
@@ -67,7 +70,7 @@ type ProductRecord = {
   stockStatus?: string;
   featured?: boolean;
   status?: string;
-  variants?: Array<{ size?: string; color?: string; material?: string; stock?: number | string; price?: number | string }>;
+  variants?: Array<{ id?: number; sku?: string; size?: string; color?: string; colorCode?: string; material?: string; stock?: number | string; quantityOnHand?: number; price?: number | string; priceOverride?: number | null }>;
   metaTitle?: string;
   metaDescription?: string;
   urlSlug?: string;
@@ -77,8 +80,10 @@ type ProductRecord = {
 
 type ProductVariant = {
   id: string;
+  sku: string;
   size: string;
   color: string;
+  colorCode: string;
   material: string;
   stock: string;
   price: string;
@@ -182,7 +187,7 @@ const DEFAULT_FORM: ProductFormValues = {
   tags: "",
   images: [],
   variants: [
-    { id: "variant-1", size: "", color: "", material: "", stock: "", price: "" },
+    { id: "variant-1", sku: "", size: "", color: "", colorCode: "", material: "", stock: "", price: "" },
   ],
   featured: false,
   status: "DRAFT",
@@ -237,95 +242,6 @@ function formatFileSize(bytes: number) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-const bulkTemplateHeaders = [
-  "name", "sku", "slug", "shortDescription", "fullDescription", "description", "price", "discountPercent", "tax",
-  "countInStock", "lowStockAlert", "availability", "warehouse", "category", "brand", "collection", "tags", "size",
-  "color", "material", "status", "metaTitle", "metaDescription", "keywords", "images",
-];
-
-const bulkTemplateExample: Record<string, string> = {
-  name: "Example Product",
-  sku: "HST001",
-  slug: "example-product",
-  price: "145",
-  countInStock: "10",
-  lowStockAlert: "2",
-  availability: "IN_STOCK",
-  warehouse: "Main",
-  category: "Example Category",
-  brand: "Example Brand",
-  status: "DRAFT",
-  images: "HST001-1.jpg|HST001-2.jpg",
-};
-
-type BulkPreviewRow = {
-  rowNumber: number;
-  values: Record<string, string>;
-  errors: string[];
-  warnings: string[];
-};
-
-type BulkImportRow = {
-  rowNumber: number;
-  sku: string | null;
-  slug: string | null;
-  status: string;
-  productId?: number;
-  images?: string[];
-  errors: string[];
-  warnings: string[];
-};
-
-type BulkImportResult = {
-  summary: { total: number; valid: number; failed: number; created: number };
-  rows: BulkImportRow[];
-};
-
-function isBulkImportResult(value: unknown): value is BulkImportResult {
-  if (!value || typeof value !== "object") return false;
-  const result = value as Partial<BulkImportResult>;
-  return Boolean(
-    result.summary
-    && typeof result.summary.total === "number"
-    && typeof result.summary.valid === "number"
-    && typeof result.summary.failed === "number"
-    && typeof result.summary.created === "number"
-    && Array.isArray(result.rows)
-    && result.rows.every((row) => row && typeof row.rowNumber === "number" && typeof row.status === "string" && Array.isArray(row.errors) && Array.isArray(row.warnings))
-  );
-}
-
-const bulkRequiredFields = ["name", "sku", "slug", "price", "countInStock", "category", "brand"];
-const bulkNumericFields = ["price", "discountPercent", "tax", "countInStock", "lowStockAlert"];
-const bulkStatuses = new Set(["ACTIVE", "DRAFT", "ARCHIVED"]);
-const bulkAvailabilities = new Set(["IN_STOCK", "LOW_STOCK", "OUT_OF_STOCK"]);
-const bulkHeaderAliases: Record<string, string> = {
-  productname: "name",
-  productsku: "sku",
-  categoryname: "category",
-  brandname: "brand",
-  countinstock: "countInStock",
-  lowstockalert: "lowStockAlert",
-  discountpercent: "discountPercent",
-  fulldescription: "fullDescription",
-  shortdescription: "shortDescription",
-  metatitle: "metaTitle",
-  metadescription: "metaDescription",
-};
-
-function normalizeBulkHeader(value: unknown) {
-  return String(value ?? "").replace(/^\uFEFF/, "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
-}
-
-function canonicalizeBulkHeader(value: unknown) {
-  const normalized = normalizeBulkHeader(value);
-  return bulkHeaderAliases[normalized] || bulkTemplateHeaders.find((field) => normalizeBulkHeader(field) === normalized) || normalized;
-}
-
-function normalizeBulkValue(value: unknown) {
-  return String(value ?? "").trim();
-}
-
 function downloadBulkTemplate() {
   const escapeCsvCell = (value: string) => /[",\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
   const exampleRow = bulkTemplateHeaders.map((field) => escapeCsvCell(bulkTemplateExample[field] || ""));
@@ -338,79 +254,10 @@ function downloadBulkTemplate() {
   URL.revokeObjectURL(url);
 }
 
-async function parseBulkProductFile(file: File, categoryNames: string[], brandNames: string[]): Promise<BulkPreviewRow[]> {
-  const XLSX = await import("xlsx");
-  const workbook = XLSX.read(await file.arrayBuffer(), { type: "array", raw: false });
-  const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
-  if (!firstSheet) throw new Error("The selected file contains no worksheet.");
-  const matrix = XLSX.utils.sheet_to_json<unknown[]>(firstSheet, { header: 1, defval: "", raw: false });
-  const headers = (matrix[0] || []).map(canonicalizeBulkHeader);
-  if (!headers.length || !headers.some((header) => bulkTemplateHeaders.includes(header))) {
-    throw new Error("The first row must contain product template column names.");
-  }
-  const categorySet = new Set(categoryNames.map((name) => name.trim().toLowerCase()));
-  const brandSet = new Set(brandNames.map((name) => name.trim().toLowerCase()));
-  const rows = matrix.slice(1).map((cells, index) => {
-    const rowNumber = index + 2;
-    const errors: string[] = [];
-    const values: Record<string, string> = Object.fromEntries(bulkTemplateHeaders.map((field) => {
-      const columnIndex = headers.findIndex((header) => header === field);
-      const address = columnIndex >= 0 ? XLSX.utils.encode_cell({ r: rowNumber - 1, c: columnIndex }) : "";
-      const cell = address ? firstSheet[address] as { f?: string; t?: string; v?: unknown; z?: string; w?: string } | undefined : undefined;
-      if (bulkNumericFields.includes(field) && cell?.f) valuesIssue(errors, `${field} contains a formula; enter a literal number`);
-      const dateFormat = String(cell?.z || "").toLowerCase();
-      if (bulkNumericFields.includes(field) && (cell?.t === "d" || (typeof cell?.v === "number" && /[ymdhis]/.test(dateFormat)))) {
-        valuesIssue(errors, `${field} contains a date; enter a literal number`);
-      }
-      return [field, normalizeBulkValue(cell?.w ?? (columnIndex >= 0 ? cells[columnIndex] : ""))];
-    }));
-    return { rowNumber, values, errors, warnings: [] as string[] };
-  }).filter(({ values }) => Object.values(values).some(Boolean));
-
-  const counts = (field: string) => rows.reduce((result, row) => {
-    const value = row.values[field].toLowerCase();
-    if (value) result.set(value, (result.get(value) || 0) + 1);
-    return result;
-  }, new Map<string, number>());
-  const skuCounts = counts("sku");
-  const slugCounts = counts("slug");
-
-  rows.forEach(({ values, errors, warnings }) => {
-    bulkRequiredFields.forEach((field) => { if (!values[field]) errors.push(`${field} is required`); });
-    bulkNumericFields.forEach((field) => { if (values[field] && !Number.isFinite(Number(values[field]))) errors.push(`${field} must be numeric`); });
-    if (values.price && Number(values.price) <= 0) errors.push("price must be greater than zero");
-    ["discountPercent", "tax", "countInStock", "lowStockAlert"].forEach((field) => { if (values[field] && Number(values[field]) < 0) errors.push(`${field} cannot be negative`); });
-    if (values.status && !bulkStatuses.has(values.status.toUpperCase())) errors.push("status must be ACTIVE, DRAFT, or ARCHIVED");
-    if (values.availability && !bulkAvailabilities.has(values.availability.toUpperCase())) errors.push("availability must be IN_STOCK, LOW_STOCK, or OUT_OF_STOCK");
-    if (values.category && !categorySet.has(values.category.toLowerCase())) errors.push(`category \"${values.category}\" was not found`);
-    if (values.brand && !brandSet.has(values.brand.toLowerCase())) errors.push(`brand \"${values.brand}\" was not found`);
-    if (values.sku && skuCounts.get(values.sku.toLowerCase())! > 1) errors.push("duplicate SKU in file");
-    if (values.slug && slugCounts.get(values.slug.toLowerCase())! > 1) errors.push("duplicate slug in file");
-    if (!values.images) warnings.push("No images referenced");
-    else {
-      const imageNames = values.images.split("|").map((name) => name.trim());
-      if (imageNames.some((name) => !name)) errors.push("images contains an empty filename entry");
-      imageNames.filter(Boolean).forEach((name) => {
-        if (/^blob:/i.test(name)) errors.push(`images contains a blob URL: ${name}`);
-        else if (/^https?:\/\//i.test(name)) errors.push(`images must contain filenames, not URLs: ${name}`);
-        else if (/(^|[\\/])\.\.([\\/]|$)/.test(name)) errors.push(`images contains a path traversal value: ${name}`);
-        else if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\.(?:jpe?g|png|webp)$/i.test(name)) errors.push(`images contains an invalid image filename: ${name}`);
-      });
-    }
-  });
-  return rows;
-}
-
-function valuesIssue(errors: string[], message: string) {
-  if (!errors.includes(message)) errors.push(message);
-}
-
 function fetchAdmin(path: string, options: RequestInit = {}) {
-  const token = typeof window !== "undefined" ? window.localStorage.getItem("valerion.token") : null;
   const headers = new Headers(options.headers || {});
-  if (token) headers.set("Authorization", `Bearer ${token}`);
   if (!headers.has("Content-Type") && options.body && typeof options.body === "string") headers.set("Content-Type", "application/json");
-  return fetch(`/api/admin${path}`, { ...options, headers }).then(async (res) => {
+  return adminApiFetch(`/api/admin${path}`, { ...options, headers }).then(async (res) => {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data?.message || "Admin request failed");
     return data;
@@ -440,6 +287,18 @@ function normalizeBrandPayload(payload: unknown): BrandRecord[] | null {
   }
 
   return null;
+}
+
+function ErrorState({ message }: { message: string }) {
+  return (
+    <div className="rounded-[24px] border border-[#E5E7EB] bg-white p-8 text-sm text-[#111827] shadow-[0_20px_50px_-30px_rgba(15,23,42,0.25)]">
+      <div className="flex items-center gap-3">
+        <span className="rounded-full border border-rose-200 bg-rose-50 px-3 py-1 text-xs font-semibold uppercase tracking-[0.2em] text-rose-700">Error</span>
+        <span className="font-semibold text-[#111827]">Unable to load product data</span>
+      </div>
+      <p className="mt-3 text-[#475569]">{message}</p>
+    </div>
+  );
 }
 
 const KPI_CARDS = [
@@ -481,6 +340,179 @@ const chartTooltipStyle = {
 };
 
 const inputBase = "h-[44px] rounded-[14px] border border-[#E7EBF3] bg-white px-4 text-sm text-[#0A1931] shadow-sm outline-none transition duration-200 focus:border-[#D4AF37] focus:ring-2 focus:ring-[#D4AF37]/15";
+const bulkTemplateHeaders = [
+  "name", "sku", "slug", "shortDescription", "fullDescription", "description", "price", "discountPercent", "tax",
+  "countInStock", "lowStockAlert", "availability", "warehouse", "category", "brand", "collection", "tags", "size",
+  "color", "material", "status", "metaTitle", "metaDescription", "keywords", "images",
+];
+const bulkTemplateExample: Record<string, string> = {
+  name: "Example Product",
+  sku: "HST001",
+  slug: "example-product",
+  price: "145",
+  countInStock: "10",
+  lowStockAlert: "2",
+  availability: "IN_STOCK",
+  warehouse: "Main",
+  category: "Example Category",
+  brand: "Example Brand",
+  status: "DRAFT",
+  images: "HST001-1.jpg|HST001-2.jpg",
+};
+
+type BulkPreviewRow = {
+  rowNumber: number;
+  values: Record<string, string>;
+  errors: string[];
+  warnings: string[];
+};
+
+type BulkParseResult = {
+  rows: BulkPreviewRow[];
+  validRows: number;
+};
+
+type BulkImportRow = {
+  rowNumber: number;
+  sku: string | null;
+  slug: string | null;
+  status: string;
+  productId?: number;
+  images?: string[];
+  errors: string[];
+  warnings: string[];
+};
+
+type BulkImportResult = {
+  summary: { total: number; valid: number; failed: number; created: number };
+  rows: BulkImportRow[];
+};
+
+function isBulkImportResult(value: unknown): value is BulkImportResult {
+  if (!value || typeof value !== "object") return false;
+  const result = value as Partial<BulkImportResult>;
+  return Boolean(
+    result.summary
+    && typeof result.summary.total === "number"
+    && typeof result.summary.valid === "number"
+    && typeof result.summary.failed === "number"
+    && typeof result.summary.created === "number"
+    && Array.isArray(result.rows)
+    && result.rows.every((row) => row && typeof row.rowNumber === "number" && typeof row.status === "string" && Array.isArray(row.errors) && Array.isArray(row.warnings) && (row.images === undefined || Array.isArray(row.images)))
+  );
+}
+
+const bulkRequiredFields = ["name", "sku", "slug", "price", "countInStock", "category", "brand"];
+const bulkNumericFields = ["price", "discountPercent", "tax", "countInStock", "lowStockAlert"];
+const bulkStatuses = new Set(["ACTIVE", "DRAFT", "ARCHIVED"]);
+const bulkAvailabilities = new Set(["IN_STOCK", "LOW_STOCK", "OUT_OF_STOCK"]);
+const bulkHeaderAliases: Record<string, string> = {
+  productname: "name",
+  productsku: "sku",
+  categoryname: "category",
+  brandname: "brand",
+  countinstock: "countInStock",
+  lowstockalert: "lowStockAlert",
+  discountpercent: "discountPercent",
+  fulldescription: "fullDescription",
+  shortdescription: "shortDescription",
+  metatitle: "metaTitle",
+  metadescription: "metaDescription",
+};
+
+function normalizeBulkHeader(value: unknown) {
+  return String(value ?? "")
+    .replace(/^\uFEFF/, "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
+}
+
+function canonicalizeBulkHeader(value: unknown) {
+  const normalized = normalizeBulkHeader(value);
+  return bulkHeaderAliases[normalized] || bulkTemplateHeaders.find((field) => normalizeBulkHeader(field) === normalized) || normalized;
+}
+
+function normalizeBulkValue(value: unknown) {
+  return String(value ?? "").trim();
+}
+
+async function parseBulkProductFile(file: File, categoryNames: string[], brandNames: string[]): Promise<BulkParseResult> {
+  const XLSX = await import("xlsx");
+  const workbook = XLSX.read(await file.arrayBuffer(), { type: "array", raw: false });
+  const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
+  if (!firstSheet) throw new Error("The selected file contains no worksheet.");
+  const matrix = XLSX.utils.sheet_to_json<unknown[]>(firstSheet, { header: 1, defval: "", raw: false });
+  const headerRow = matrix[0] || [];
+  const headers = headerRow.map(canonicalizeBulkHeader);
+  if (!headers.length || !headers.some((header) => bulkTemplateHeaders.includes(header))) {
+    throw new Error("The first row must contain product template column names.");
+  }
+  const categorySet = new Set(categoryNames.map((name) => name.trim().toLowerCase()));
+  const brandSet = new Set(brandNames.map((name) => name.trim().toLowerCase()));
+  const rows = matrix.slice(1).map((row, index) => ({ row, rowNumber: index + 2 })).filter(({ row }) => row.some((cell) => normalizeBulkValue(cell))).map(({ row, rowNumber }) => {
+    const cellIssues = new Map<string, string>();
+    const values = Object.fromEntries(bulkTemplateHeaders.map((field) => {
+      const columnIndex = headers.findIndex((header) => header === field);
+      const cellAddress = columnIndex >= 0 ? XLSX.utils.encode_cell({ r: rowNumber - 1, c: columnIndex }) : "";
+      const cell = cellAddress ? firstSheet[cellAddress] as { f?: string; t?: string; v?: unknown; z?: string; w?: string } | undefined : undefined;
+      const dateFormat = String(cell?.z || "").toLowerCase();
+      if (bulkNumericFields.includes(field) && cell?.f) cellIssues.set(field, `${field} contains a formula; enter a literal number`);
+      if (bulkNumericFields.includes(field) && (cell?.t === "d" || (typeof cell?.v === "number" && /[ymdhis]/.test(dateFormat)))) {
+        cellIssues.set(field, `${field} contains a date; enter a literal number`);
+      }
+      return [field, normalizeBulkValue(cell?.w ?? (columnIndex >= 0 ? row[columnIndex] : ""))];
+    }));
+    return { rowNumber, values, errors: Array.from(cellIssues.values()), warnings: [] };
+  });
+  const skuCounts = new Map<string, number>();
+  const slugCounts = new Map<string, number>();
+  rows.forEach(({ values }) => {
+    const sku = values.sku.toLowerCase();
+    const slug = values.slug.toLowerCase();
+    if (sku) skuCounts.set(sku, (skuCounts.get(sku) || 0) + 1);
+    if (slug) slugCounts.set(slug, (slugCounts.get(slug) || 0) + 1);
+  });
+
+  rows.forEach((row) => {
+    const { values, errors } = row;
+    bulkRequiredFields.forEach((field) => {
+      if (!values[field]) errors.push(`${field} is required`);
+    });
+    bulkNumericFields.forEach((field) => {
+      if (values[field] && !Number.isFinite(Number(values[field]))) errors.push(`${field} must be numeric`);
+    });
+    if (values.price && Number(values.price) <= 0) errors.push("price must be greater than zero");
+    ["discountPercent", "tax", "countInStock", "lowStockAlert"].forEach((field) => {
+      if (values[field] && Number(values[field]) < 0) errors.push(`${field} cannot be negative`);
+    });
+    if (values.status && !bulkStatuses.has(values.status.toUpperCase())) errors.push("status must be ACTIVE, DRAFT, or ARCHIVED");
+    if (values.availability && !bulkAvailabilities.has(values.availability.toUpperCase())) errors.push("availability must be IN_STOCK, LOW_STOCK, or OUT_OF_STOCK");
+    if (values.category && !categorySet.has(values.category.toLowerCase())) errors.push(`category \"${values.category}\" was not found`);
+    if (values.brand && !brandSet.has(values.brand.toLowerCase())) errors.push(`brand \"${values.brand}\" was not found`);
+    if (values.sku && skuCounts.get(values.sku.toLowerCase())! > 1) errors.push("duplicate SKU in file");
+    if (values.slug && slugCounts.get(values.slug.toLowerCase())! > 1) errors.push("duplicate slug in file");
+    if (!values.images) {
+      row.warnings.push("No images referenced");
+    } else {
+      const imageNames = values.images.split("|").map((imageName) => imageName.trim());
+      if (imageNames.some((imageName) => !imageName)) errors.push("images contains an empty filename entry");
+      imageNames.filter(Boolean).forEach((imageName) => {
+        if (/^blob:/i.test(imageName)) {
+          errors.push(`images contains a blob URL: ${imageName}`);
+        } else if (/^https?:\/\//i.test(imageName)) {
+          errors.push(`images must contain filenames, not URLs: ${imageName}`);
+        } else if (/(^|[\\/])\.\.([\\/]|$)/.test(imageName)) {
+          errors.push(`images contains a path traversal value: ${imageName}`);
+        } else if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\.(?:jpe?g|png|webp)$/i.test(imageName)) {
+          errors.push(`images contains an invalid image filename: ${imageName}`);
+        }
+      });
+    }
+  });
+
+  return { rows, validRows: rows.filter((row) => row.errors.length === 0).length };
+}
 
 function clamp(value: number, min: number, max: number) {
   return Math.min(Math.max(value, min), max);
@@ -947,7 +979,7 @@ function ProductsGrid({ products, onOpenDrawer, selectedIds, onToggleSelect, all
           return (
             <div key={product.id} className="group overflow-hidden rounded-[20px] border border-[#E7EBF3] bg-white shadow-[0_16px_40px_-26px_rgba(15,23,42,0.08)] transition duration-200 hover:-translate-y-1 hover:shadow-[0_18px_44px_-26px_rgba(15,23,42,0.12)]">
               <div className="relative overflow-hidden rounded-t-[20px] bg-[#F8FAFC]" style={{ minHeight: 180 }}>
-                <img src={product.images?.[0] || "https://via.placeholder.com/320x180"} alt={product.name} className="h-full w-full object-cover transition duration-200 group-hover:scale-105" />
+                <img src={resolveAssetUrl(product.images?.[0] || "https://via.placeholder.com/320x180")} alt={product.name} className="h-full w-full object-cover transition duration-200 group-hover:scale-105" />
               </div>
               <div className="p-5">
                 <div className="flex items-center justify-between gap-3">
@@ -1025,7 +1057,7 @@ function ProductsTable({ products, selectedIds, onToggleSelect, onToggleSelectAl
                   <td className="sticky left-0 z-10 bg-inherit px-4 py-4"><input type="checkbox" checked={selectedIds.includes(product.id)} onChange={() => onToggleSelect(product.id)} className="h-4 w-4 rounded border-[#D4AF37] text-[#D4AF37] focus:ring-[#D4AF37]" /></td>
                   <td className="px-4 py-4">
                     <div className="flex h-13 w-13 items-center justify-center overflow-hidden rounded-[12px] bg-[#F8FAFC]">
-                      {product.images?.[0] ? <img src={product.images[0]} alt={product.name} className="h-full w-full object-cover" /> : <div className="text-xs uppercase tracking-[0.24em] text-[#94A3AF]">No image</div>}
+                      {product.images?.[0] ? <img src={resolveAssetUrl(product.images[0])} alt={product.name} className="h-full w-full object-cover" /> : <div className="text-xs uppercase tracking-[0.24em] text-[#94A3AF]">No image</div>}
                     </div>
                   </td>
                   <td className="px-4 py-4">
@@ -1079,11 +1111,13 @@ function LuxuryProductsHeader({
   onCreate,
   onImport,
   onExport,
+  readOnly = false,
 }: {
   selectedCount: number;
   onCreate: () => void;
   onImport: () => void;
   onExport: () => void;
+  readOnly?: boolean;
 }) {
   return (
     <motion.div
@@ -1104,15 +1138,15 @@ function LuxuryProductsHeader({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
-          <button type="button" onClick={onImport} className="inline-flex h-[46px] items-center justify-center rounded-[14px] border border-[#E5E7EB] bg-[#FFFFFF] px-4 text-sm font-semibold text-[#111827] transition duration-200 hover:border-[#D4AF37] hover:bg-[#FFF8E8]">
-            <Upload className="mr-2 h-4 w-4 text-[#0F172A]" /> Import
-          </button>
+          {!readOnly && <button type="button" onClick={onImport} className="inline-flex h-[46px] items-center justify-center rounded-[14px] border border-[#E5E7EB] bg-[#FFFFFF] px-4 text-sm font-semibold text-[#111827] transition duration-200 hover:border-[#D4AF37] hover:bg-[#FFF8E8]">
+            <Upload className="mr-2 h-4 w-4 text-[#0F172A]" /> Bulk Add Products
+          </button>}
           <button type="button" onClick={onExport} className="inline-flex h-[46px] items-center justify-center rounded-[14px] border border-[#E5E7EB] bg-[#FFFFFF] px-4 text-sm font-semibold text-[#111827] transition duration-200 hover:border-[#D4AF37] hover:bg-[#FFF8E8]">
             <Download className="mr-2 h-4 w-4 text-[#0F172A]" /> Export
           </button>
-          <button type="button" onClick={onCreate} className="inline-flex h-[46px] items-center justify-center rounded-[14px] bg-[#0F172A] px-5 text-sm font-semibold text-white shadow-[0_8px_24px_rgba(15,23,42,0.16)] transition duration-200 hover:bg-[#111827]">
+          {!readOnly && <button type="button" onClick={onCreate} className="inline-flex h-[46px] items-center justify-center rounded-[14px] bg-[#0F172A] px-5 text-sm font-semibold text-white shadow-[0_8px_24px_rgba(15,23,42,0.16)] transition duration-200 hover:bg-[#111827]">
             <Plus className="mr-2 h-4 w-4" /> Add Product
-          </button>
+          </button>}
         </div>
       </div>
       {selectedCount > 0 && (
@@ -1122,6 +1156,303 @@ function LuxuryProductsHeader({
         </div>
       )}
     </motion.div>
+  );
+}
+
+function BulkProductImportModal({
+  open,
+  onClose,
+  onImported,
+  categoryNames,
+  brandNames,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onImported: () => void;
+  categoryNames: string[];
+  brandNames: string[];
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const zipInputRef = useRef<HTMLInputElement>(null);
+  const [file, setFile] = useState<File | null>(null);
+  const [zipFile, setZipFile] = useState<File | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [isZipDragging, setIsZipDragging] = useState(false);
+  const [fileError, setFileError] = useState("");
+  const [zipError, setZipError] = useState("");
+  const [parseError, setParseError] = useState("");
+  const [isParsing, setIsParsing] = useState(false);
+  const [isImporting, setIsImporting] = useState(false);
+  const [importError, setImportError] = useState("");
+  const [importResult, setImportResult] = useState<BulkImportResult | null>(null);
+  const [previewRows, setPreviewRows] = useState<BulkPreviewRow[]>([]);
+  const [validRowCount, setValidRowCount] = useState(0);
+  const importInProgress = useRef(false);
+
+  const selectFile = async (candidate: File | undefined) => {
+    if (!candidate || isImporting) return;
+    const isSupported = /\.(csv|xlsx)$/i.test(candidate.name);
+    if (!isSupported) {
+      setFile(null);
+      setFileError("Choose a CSV or XLSX file to continue.");
+      setImportError("");
+      setImportResult(null);
+      return;
+    }
+    setFileError("");
+    setParseError("");
+    setImportError("");
+    setImportResult(null);
+    setFile(candidate);
+    setPreviewRows([]);
+    setValidRowCount(0);
+    setIsParsing(true);
+    try {
+      const result = await parseBulkProductFile(candidate, categoryNames, brandNames);
+      setPreviewRows(result.rows);
+      setValidRowCount(result.validRows);
+    } catch (error) {
+      setParseError(error instanceof Error ? error.message : "Unable to read this file.");
+    } finally {
+      setIsParsing(false);
+    }
+  };
+
+  const clearFile = () => {
+    if (isImporting) return;
+    setFile(null);
+    setFileError("");
+    setParseError("");
+    setPreviewRows([]);
+    setValidRowCount(0);
+    if (inputRef.current) inputRef.current.value = "";
+  };
+
+  const selectZip = (candidate: File | undefined) => {
+    if (!candidate || isImporting) return;
+    setImportError("");
+    setImportResult(null);
+    if (candidate.size === 0) {
+      setZipFile(null);
+      setZipError("The selected ZIP file is empty.");
+      if (zipInputRef.current) zipInputRef.current.value = "";
+      return;
+    }
+    if (!/\.zip$/i.test(candidate.name)) {
+      setZipFile(null);
+      setZipError("Choose a ZIP file to continue.");
+      if (zipInputRef.current) zipInputRef.current.value = "";
+      return;
+    }
+    setZipError("");
+    setZipFile(candidate);
+  };
+
+  const clearZip = () => {
+    if (isImporting) return;
+    setZipFile(null);
+    setZipError("");
+    if (zipInputRef.current) zipInputRef.current.value = "";
+  };
+
+  const canImport = Boolean(
+    file
+    && zipFile
+    && previewRows.length > 0
+    && validRowCount === previewRows.length
+    && !fileError
+    && !zipError
+    && !parseError
+    && !isParsing
+    && !isImporting
+  );
+
+  const handleImport = async () => {
+    if (!canImport || !file || !zipFile || importInProgress.current) return;
+    importInProgress.current = true;
+    setIsImporting(true);
+    setImportError("");
+    setImportResult(null);
+    try {
+      const formData = new FormData();
+      formData.append("productFile", file);
+      formData.append("imagesZip", zipFile);
+      const response: unknown = await fetchAdmin("/products/bulk-import", { method: "POST", body: formData });
+      if (!isBulkImportResult(response)) throw new Error("Bulk import returned an unexpected response.");
+      setImportResult(response);
+      if (response.summary.created > 0) {
+        onImported();
+        clearFile();
+        clearZip();
+      }
+    } catch (error) {
+      setImportError(error instanceof Error ? error.message : "Bulk product import failed.");
+    } finally {
+      importInProgress.current = false;
+      setIsImporting(false);
+    }
+  };
+
+  const closeModal = () => {
+    if (isImporting) return;
+    clearFile();
+    clearZip();
+    setImportError("");
+    setImportResult(null);
+    onClose();
+  };
+
+  return (
+    <Modal open={open} title="Bulk Add Products" onClose={closeModal} scrollable footer={
+      <div className="flex flex-col-reverse gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <p className="text-xs text-[#64748B]" aria-live="polite">
+          {isImporting ? "Importing products and images…" : importResult ? `${importResult.summary.created} products created.` : "Import is available when both files pass validation."}
+        </p>
+        <button type="button" onClick={importResult?.summary.created ? closeModal : () => void handleImport()} disabled={!canImport && !importResult?.summary.created} className="inline-flex h-[44px] items-center justify-center rounded-[14px] bg-[#0F172A] px-5 text-sm font-semibold text-white transition disabled:cursor-not-allowed disabled:opacity-40">
+          {isImporting ? "Importing…" : importResult?.summary.created ? "Done" : "Import products"}
+        </button>
+      </div>
+    }>
+      <div className="space-y-6">
+        <div className="grid gap-2 sm:grid-cols-3">
+          {["Download Template", "Upload Product Data", "Upload Product Images ZIP", "Preview", "Validation", "Import"].map((step, index) => (
+            <div key={step} className={`rounded-[14px] border p-3 ${index < 2 ? "border-[#D4AF37]/40 bg-[#FFF8E8]" : "border-[#E5E7EB] bg-[#F8F9FB]"}`}>
+              <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-[#64748B]">Step {index + 1}</p>
+              <p className="mt-1 text-sm font-semibold text-[#111827]">{step}</p>
+            </div>
+          ))}
+        </div>
+
+        <div className="flex flex-col gap-3 rounded-[18px] border border-[#E5E7EB] bg-[#F8F9FB] p-4 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <p className="text-sm font-semibold text-[#111827]">Start with the HASTON template</p>
+            <p className="mt-1 text-xs leading-5 text-[#64748B]">The images column must contain filenames, not URLs or embedded Excel images. Example: HST001-1.jpg|HST001-2.jpg.</p>
+            <p className="mt-2 text-xs leading-5 text-[#64748B]">Use the SKU as the filename prefix. Include those exact files in the ZIP, for example HST001-1.jpg and HST001-2.jpg.</p>
+          </div>
+          <button type="button" onClick={downloadBulkTemplate} className="inline-flex h-[42px] shrink-0 items-center justify-center gap-2 rounded-[14px] border border-[#D4AF37] bg-white px-4 text-sm font-semibold text-[#0F172A] transition hover:bg-[#FFF8E8]">
+            <Download className="h-4 w-4" /> Download template
+          </button>
+        </div>
+
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => inputRef.current?.click()}
+          onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") inputRef.current?.click(); }}
+          onDragEnter={(event) => { event.preventDefault(); setIsDragging(true); }}
+          onDragOver={(event) => event.preventDefault()}
+          onDragLeave={() => setIsDragging(false)}
+          onDrop={(event) => { event.preventDefault(); setIsDragging(false); void selectFile(event.dataTransfer.files?.[0]); }}
+          className={`cursor-pointer rounded-[20px] border border-dashed p-8 text-center transition ${isDragging ? "border-[#D4AF37] bg-[#FFF8E8]" : "border-[#CBD5E1] bg-white hover:border-[#D4AF37] hover:bg-[#FFFCF4]"}`}
+        >
+          <input ref={inputRef} type="file" accept=".csv,.xlsx" className="hidden" onChange={(event) => void selectFile(event.target.files?.[0])} />
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-[16px] bg-[#F8F9FB] text-[#0F172A]"><Upload className="h-5 w-5" /></div>
+          <p className="mt-4 text-sm font-semibold text-[#111827]">Drop your CSV or XLSX file here</p>
+          <p className="mt-1 text-xs text-[#64748B]">or click to browse from your computer</p>
+        </div>
+
+        <div className="space-y-3 rounded-[18px] border border-[#E5E7EB] bg-white p-4">
+          <div>
+            <p className="text-sm font-semibold text-[#111827]">Product Images</p>
+            <p className="mt-1 text-xs leading-5 text-[#64748B]">Upload a ZIP containing the product images referenced in the Excel images column.</p>
+            <p className="mt-1 text-xs leading-5 text-[#94A3B8]">Selected locally; the ZIP is uploaded when you import.</p>
+          </div>
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={() => zipInputRef.current?.click()}
+            onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") zipInputRef.current?.click(); }}
+            onDragEnter={(event) => { event.preventDefault(); setIsZipDragging(true); }}
+            onDragOver={(event) => event.preventDefault()}
+            onDragLeave={() => setIsZipDragging(false)}
+            onDrop={(event) => { event.preventDefault(); setIsZipDragging(false); selectZip(event.dataTransfer.files?.[0]); }}
+            className={`cursor-pointer rounded-[16px] border border-dashed p-5 text-center transition ${isZipDragging ? "border-[#D4AF37] bg-[#FFF8E8]" : "border-[#CBD5E1] bg-[#F8F9FB] hover:border-[#D4AF37] hover:bg-[#FFFCF4]"}`}
+          >
+            <input ref={zipInputRef} type="file" accept=".zip" className="hidden" onChange={(event) => selectZip(event.target.files?.[0])} />
+            <p className="text-sm font-semibold text-[#111827]">Choose Images ZIP</p>
+            <p className="mt-1 text-xs text-[#64748B]">Drop a .zip file here or click to browse</p>
+          </div>
+          {zipError ? <p className="rounded-[12px] border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">{zipError}</p> : null}
+          {zipFile ? (
+            <div className="flex items-center justify-between gap-4 rounded-[14px] border border-[#D4AF37]/40 bg-[#FFF8E8] p-3">
+              <div className="min-w-0"><p className="truncate text-sm font-semibold text-[#111827]">{zipFile.name}</p><p className="mt-1 text-xs text-[#64748B]">{formatFileSize(zipFile.size)}</p></div>
+              <button type="button" onClick={clearZip} className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[#E7C76A] bg-white text-[#64748B] transition hover:text-rose-600" aria-label="Remove selected images ZIP">×</button>
+            </div>
+          ) : null}
+        </div>
+
+        {fileError || parseError || importError ? <p role="alert" className="rounded-[14px] border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{importError || fileError || parseError}</p> : null}
+
+        {importResult ? (
+          <div role="status" aria-live="polite" className={`space-y-3 rounded-[18px] border p-4 ${importResult.summary.failed ? "border-amber-200 bg-amber-50" : "border-emerald-200 bg-emerald-50"}`}>
+            <div>
+              <p className="text-sm font-semibold text-[#111827]">{importResult.summary.created ? "Import completed" : "Validation completed"}</p>
+              <p className="mt-1 text-xs text-[#475569]">Total: {importResult.summary.total} · Valid: {importResult.summary.valid} · Failed: {importResult.summary.failed} · Created: {importResult.summary.created}</p>
+            </div>
+            {importResult.rows.map((row) => (
+              <div key={`${row.rowNumber}-${row.sku || row.slug || "row"}`} className="rounded-[12px] border border-white/80 bg-white/80 p-3 text-xs">
+                <p className="font-semibold text-[#111827]">Row {row.rowNumber}: {row.sku || row.slug || "Product"} · {row.status}{row.productId ? ` · ID ${row.productId}` : ""}</p>
+                {row.errors.length ? <p className="mt-1 text-rose-700">{row.errors.join("; ")}</p> : null}
+                {row.warnings.length ? <p className="mt-1 text-amber-700">{row.warnings.join("; ")}</p> : null}
+                {row.images?.length ? <p className="mt-1 break-all text-[#475569]">Images: {row.images.join(", ")}</p> : null}
+              </div>
+            ))}
+          </div>
+        ) : null}
+
+        {file ? (
+          <div className="flex items-center justify-between gap-4 rounded-[18px] border border-[#D4AF37]/40 bg-[#FFF8E8] p-4">
+            <div className="flex min-w-0 items-center gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] bg-white text-[#0F172A]"><FileText className="h-5 w-5" /></div>
+              <div className="min-w-0"><p className="truncate text-sm font-semibold text-[#111827]">{file.name}</p><p className="mt-1 text-xs text-[#64748B]">{formatFileSize(file.size)} • {isParsing ? "Reading file..." : "Ready for preview"}</p></div>
+            </div>
+            <button type="button" onClick={clearFile} className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#E7C76A] bg-white text-[#64748B] transition hover:text-rose-600" aria-label="Remove selected file">×</button>
+          </div>
+        ) : (
+          <div className="rounded-[18px] border border-[#E5E7EB] bg-[#F8F9FB] p-5 text-center"><p className="text-sm font-semibold text-[#475569]">No file selected</p><p className="mt-1 text-xs text-[#94A3B8]">Your preview and validation summary will appear here.</p></div>
+        )}
+
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div className="rounded-[18px] border border-[#E5E7EB] bg-white p-5">
+            <p className="text-[10px] font-semibold uppercase tracking-[0.22em] text-[#94A3B8]">Preview</p>
+            <p className="mt-3 text-sm font-semibold text-[#111827]">{file ? `${previewRows.length} rows loaded` : "Waiting for a file"}</p>
+            <p className="mt-1 text-xs leading-5 text-[#64748B]">{isParsing ? "Parsing locally..." : "Review the parsed rows below before import."}</p>
+          </div>
+          <div className="rounded-[18px] border border-[#E5E7EB] bg-white p-5">
+            <p className="text-[10px] font-semibold uppercase tracking-[0.22em] text-[#94A3B8]">Validation results</p>
+            <p className="mt-3 text-sm font-semibold text-[#111827]">Total: {previewRows.length} • Valid: {validRowCount} • Errors: {previewRows.length - validRowCount}</p>
+            <p className="mt-1 text-xs leading-5 text-[#64748B]">Required fields, numeric values, references, status, duplicates, and image filename syntax are checked locally.</p>
+            <p className={`mt-3 text-xs font-semibold ${zipFile ? "text-emerald-700" : "text-[#64748B]"}`}>Images ZIP: {zipFile ? "Ready" : "Not selected"}</p>
+          </div>
+        </div>
+
+        {previewRows.length > 0 ? (
+          <div className="overflow-hidden rounded-[18px] border border-[#E5E7EB] bg-white">
+            <div className="border-b border-[#E5E7EB] bg-[#F8F9FB] px-4 py-3"><p className="text-sm font-semibold text-[#111827]">Preview rows</p></div>
+            <div className="max-h-[280px] overflow-auto">
+              <table className="min-w-full text-left text-xs">
+                <thead className="sticky top-0 bg-white text-[10px] uppercase tracking-[0.18em] text-[#64748B]"><tr><th className="px-4 py-3">Row</th><th className="px-4 py-3">Product</th><th className="px-4 py-3">SKU</th><th className="px-4 py-3">Category</th><th className="px-4 py-3">Brand</th><th className="px-4 py-3">Images</th><th className="px-4 py-3">Result</th></tr></thead>
+                <tbody>
+                  {previewRows.map((row) => (
+                    <tr key={row.rowNumber} className={`border-t ${row.errors.length ? "bg-rose-50/60" : row.warnings.length ? "bg-amber-50/60" : "bg-white"}`}>
+                      <td className="px-4 py-3 font-semibold text-[#475569]">{row.rowNumber}</td>
+                      <td className="px-4 py-3 text-[#111827]">{row.values.name || "—"}</td>
+                      <td className="px-4 py-3 text-[#475569]">{row.values.sku || "—"}</td>
+                      <td className="px-4 py-3 text-[#475569]">{row.values.category || "—"}</td>
+                      <td className="px-4 py-3 text-[#475569]">{row.values.brand || "—"}</td>
+                      <td className="px-4 py-3 text-[#475569]">{row.values.images ? (() => { const count = row.values.images.split("|").filter((imageName) => imageName.trim()).length; return `${count} image${count === 1 ? "" : "s"}`; })() : "No images"}</td>
+                      <td className="min-w-[240px] px-4 py-3 text-[#475569]">{row.errors.length ? row.errors.join("; ") : row.warnings.length ? row.warnings.join("; ") : "Ready"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : null}
+
+        <p className="text-xs leading-5 text-[#64748B]">Category and brand columns must match names available to the selected store.</p>
+      </div>
+    </Modal>
   );
 }
 
@@ -1145,6 +1476,7 @@ function LuxuryProductFilters({
   onPriceRangeChange,
   onSortChange,
   onClear,
+  readOnly = false,
 }: {
   query: string;
   onQueryChange: (value: string) => void;
@@ -1165,6 +1497,7 @@ function LuxuryProductFilters({
   onPriceRangeChange: (range: [number, number]) => void;
   onSortChange: (value: string) => void;
   onClear: () => void;
+  readOnly?: boolean;
 }) {
   return (
     <motion.div
@@ -1191,9 +1524,9 @@ function LuxuryProductFilters({
           <button type="button" onClick={onClear} className="inline-flex h-[46px] items-center justify-center rounded-[14px] border border-[#E5E7EB] bg-[#FFFFFF] px-3 text-sm font-semibold text-[#111827] transition duration-200 hover:border-[#D4AF37] hover:bg-[#FFF8E8] focus:outline-none focus:ring-2 focus:ring-[#D4AF37]/30">
             Reset
           </button>
-          <button type="button" className="inline-flex h-[46px] items-center justify-center rounded-[14px] bg-[#0F172A] px-4 text-sm font-semibold text-white shadow-[0_8px_24px_rgba(15,23,42,0.16)] transition duration-200 hover:bg-[#111827] focus:outline-none focus:ring-2 focus:ring-[#D4AF37]/30">
+          {!readOnly && <button type="button" className="inline-flex h-[46px] items-center justify-center rounded-[14px] bg-[#0F172A] px-4 text-sm font-semibold text-white shadow-[0_8px_24px_rgba(15,23,42,0.16)] transition duration-200 hover:bg-[#111827] focus:outline-none focus:ring-2 focus:ring-[#D4AF37]/30">
             <Plus className="mr-2 h-4 w-4" /> Add Product
-          </button>
+          </button>}
         </div>
       </div>
       <div className="mt-4 grid w-full max-w-full min-w-0 gap-3 sm:grid-cols-2 xl:grid-cols-5">
@@ -1653,6 +1986,8 @@ function LuxuryTopSellingProducts({ products }: { products: Array<{ id: number; 
 }
 
 function RecentProducts({ products }: { products: ProductRecord[] }) {
+  const navigate = useNavigate();
+
   return (
     <div className="rounded-[24px] border border-[#E5E7EB] bg-[#FFFFFF] p-4 shadow-[0_8px_30px_rgba(0,0,0,0.06)]">
       <div className="mb-3">
@@ -1666,7 +2001,7 @@ function RecentProducts({ products }: { products: ProductRecord[] }) {
           return (
             <div key={product.id} className="group flex items-center gap-3 rounded-[16px] border border-[#E5E7EB] bg-[#F8F9FB] p-3 transition duration-200 hover:-translate-y-0.5 hover:bg-white hover:shadow-sm">
               <div className="flex h-11 w-11 items-center justify-center overflow-hidden rounded-[12px] border border-[#E5E7EB] bg-white shadow-sm">
-                {product.images?.[0] ? <img src={product.images[0]} alt={product.name} className="h-full w-full object-cover transition duration-200 group-hover:scale-105" loading="lazy" /> : <Package className="h-5 w-5 text-[#6B7280]" />}
+                      {product.images?.[0] ? <img src={resolveAssetUrl(product.images[0])} alt={product.name} className="h-full w-full object-cover transition duration-200 group-hover:scale-105" loading="lazy" /> : <Package className="h-5 w-5 text-[#6B7280]" />}
               </div>
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-semibold text-[#111827]">{product.name || "Untitled product"}</p>
@@ -1677,6 +2012,10 @@ function RecentProducts({ products }: { products: ProductRecord[] }) {
               </div>
               <div className="flex items-center gap-2 text-right">
                 <span className="text-[11px] font-semibold uppercase tracking-[0.24em] text-[#6B7280]">{formatDateLabel(product.updatedAt)}</span>
+                <button type="button" title="Edit product" aria-label={`Edit ${product.name || "product"}`} onClick={() => navigate(`/admin/products/${product.id}/edit`)} className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[#E5E7EB] bg-white px-2.5 text-xs font-semibold text-[#111827] transition duration-200 hover:border-[#D4AF37] hover:bg-[#FFF8E8]">
+                  <Edit className="h-3.5 w-3.5" />
+                  Edit
+                </button>
                 <div className="flex h-8 w-8 items-center justify-center rounded-full border border-[#E5E7EB] bg-white text-[#0F172A] transition duration-200 group-hover:border-[#D4AF37] group-hover:bg-[#FFF8E8]">
                   <ArrowUpRight className="h-4 w-4" />
                 </div>
@@ -1768,6 +2107,7 @@ function LuxuryQuickInsights({
   onAssignCategory,
   onExport,
   onDelete,
+  readOnly = false,
 }: {
   stats: Record<string, number>;
   stockHealthItems: Array<{ label: string; value: number; color: string; description: string }>;
@@ -1783,6 +2123,7 @@ function LuxuryQuickInsights({
   onAssignCategory: () => void;
   onExport: () => void;
   onDelete: () => void;
+  readOnly?: boolean;
 }) {
   const publishedPercent = stats.total ? Math.round((stats.published / stats.total) * 100) : 0;
   const draftPercent = stats.total ? Math.round((stats.drafts / stats.total) * 100) : 0;
@@ -1834,7 +2175,7 @@ function LuxuryQuickInsights({
       </motion.div>
       <InventoryHealth items={stockHealthItems} />
       <LowStockAlerts products={recentProducts} />
-      <QuickActionsCard selectedCount={selectedCount} onPublish={onPublish} onArchive={onArchive} onDuplicate={onDuplicate} onAssignCollection={onAssignCollection} onAssignCategory={onAssignCategory} onExport={onExport} onDelete={onDelete} />
+      {!readOnly && <QuickActionsCard selectedCount={selectedCount} onPublish={onPublish} onArchive={onArchive} onDuplicate={onDuplicate} onAssignCollection={onAssignCollection} onAssignCategory={onAssignCategory} onExport={onExport} onDelete={onDelete} />}
       <RecentProducts products={recentProducts.slice(0, 3)} />
     </div>
   );
@@ -1852,6 +2193,7 @@ function LuxuryProductTable({
   onEdit,
   onDuplicate,
   onArchive,
+  readOnly = false,
   pagination,
 }: {
   products: ProductRecord[];
@@ -1865,6 +2207,7 @@ function LuxuryProductTable({
   onEdit: (product: ProductRecord) => void;
   onDuplicate: (product: ProductRecord) => void;
   onArchive: (product: ProductRecord) => void;
+  readOnly?: boolean;
   pagination: { page: number; pageCount: number; pageSize: number; onPageChange: (page: number) => void; onPageSizeChange: (size: number) => void };
 }) {
   return (
@@ -1876,7 +2219,7 @@ function LuxuryProductTable({
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button type="button" onClick={exportSelected} className="inline-flex h-[40px] items-center justify-center rounded-[12px] border border-[#E5E7EB] bg-white px-3 text-sm font-semibold text-[#111827] transition duration-200 hover:border-[#D4AF37] hover:bg-[#FFF8E8]">Export</button>
-          <button type="button" className="inline-flex h-[40px] items-center justify-center rounded-[12px] border border-[#E5E7EB] bg-white px-3 text-sm font-semibold text-[#111827] transition duration-200 hover:border-[#D4AF37] hover:bg-[#FFF8E8]">Bulk actions</button>
+          {!readOnly && <button type="button" className="inline-flex h-[40px] items-center justify-center rounded-[12px] border border-[#E5E7EB] bg-white px-3 text-sm font-semibold text-[#111827] transition duration-200 hover:border-[#D4AF37] hover:bg-[#FFF8E8]">Bulk actions</button>}
         </div>
       </div>
       <div className="max-h-[560px] overflow-y-auto overflow-x-hidden">
@@ -1908,7 +2251,7 @@ function LuxuryProductTable({
                   <td className="px-3 py-2"><input type="checkbox" checked={selectedIds.includes(product.id)} onChange={() => onToggleSelect(product.id)} className="h-4 w-4 rounded border-[#D4AF37] text-[#D4AF37] focus:ring-[#D4AF37]" /></td>
                   <td className="px-3 py-2">
                     <div className="flex h-[64px] w-[64px] items-center justify-center overflow-hidden rounded-[14px] border border-[#E5E7EB] bg-white shadow-sm">
-                      {product.images?.[0] ? <img src={product.images[0]} alt={product.name} className="h-full w-full object-cover" loading="lazy" /> : <Package className="h-5 w-5 text-[#6B7280]" />}
+                      {product.images?.[0] ? <img src={resolveAssetUrl(product.images[0])} alt={product.name} className="h-full w-full object-cover" loading="lazy" /> : <Package className="h-5 w-5 text-[#6B7280]" />}
                     </div>
                   </td>
                   <td className="px-3 py-2">
@@ -1937,18 +2280,18 @@ function LuxuryProductTable({
                       <button type="button" title="Preview" onClick={() => onPreview(product)} className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#E5E7EB] bg-white text-[#111827] transition duration-200 hover:border-[#D4AF37] hover:bg-[#FFF8E8]">
                         <Eye className="h-4 w-4" />
                       </button>
-                      <button type="button" title="Edit" onClick={() => onEdit(product)} className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#E5E7EB] bg-white text-[#111827] transition duration-200 hover:border-[#D4AF37] hover:bg-[#FFF8E8]">
+                      {!readOnly && <button type="button" title="Edit" onClick={() => onEdit(product)} className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#E5E7EB] bg-white text-[#111827] transition duration-200 hover:border-[#D4AF37] hover:bg-[#FFF8E8]">
                         <Edit className="h-4 w-4" />
-                      </button>
-                      <button type="button" title="Duplicate" onClick={() => onDuplicate(product)} className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#E5E7EB] bg-white text-[#111827] transition duration-200 hover:border-[#D4AF37] hover:bg-[#FFF8E8]">
+                      </button>}
+                      {!readOnly && <button type="button" title="Duplicate" onClick={() => onDuplicate(product)} className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#E5E7EB] bg-white text-[#111827] transition duration-200 hover:border-[#D4AF37] hover:bg-[#FFF8E8]">
                         <Copy className="h-4 w-4" />
-                      </button>
-                      <button type="button" title="Publish" onClick={() => onArchive(product)} className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#E5E7EB] bg-white text-[#111827] transition duration-200 hover:border-[#D4AF37] hover:bg-[#FFF8E8]">
+                      </button>}
+                      {!readOnly && <button type="button" title="Publish" onClick={() => onArchive(product)} className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#E5E7EB] bg-white text-[#111827] transition duration-200 hover:border-[#D4AF37] hover:bg-[#FFF8E8]">
                         <CheckCircle2 className="h-4 w-4" />
-                      </button>
-                      <button type="button" title="Delete" onClick={() => onDelete(product.id)} className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-rose-200 bg-rose-50 text-rose-600 transition duration-200 hover:bg-rose-100">
+                      </button>}
+                      {!readOnly && <button type="button" title="Delete" onClick={() => onDelete(product.id)} className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-rose-200 bg-rose-50 text-rose-600 transition duration-200 hover:bg-rose-100">
                         <Trash2 className="h-4 w-4" />
-                      </button>
+                      </button>}
                     </div>
                   </td>
                 </tr>
@@ -1978,22 +2321,22 @@ function LuxuryProductTable({
   );
 }
 
-function LuxuryEmptyState({ onCreate }: { onCreate: () => void }) {
+function LuxuryEmptyState({ onCreate, readOnly = false }: { onCreate: () => void; readOnly?: boolean }) {
   return (
     <motion.div initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.3 }} className="rounded-[24px] border border-dashed border-[#E5E7EB] bg-[#FFFFFF] p-10 text-center shadow-[0_8px_30px_rgba(0,0,0,0.06)]">
       <div className="mx-auto flex h-20 w-20 items-center justify-center rounded-full border border-[#E5E7EB] bg-[#F8F9FB] text-[#0F172A]">
         <Package className="h-8 w-8" />
       </div>
       <h3 className="mt-6 text-2xl font-semibold text-[#111827]">No products have been added yet.</h3>
-      <p className="mx-auto mt-3 max-w-lg text-sm leading-7 text-[#6B7280]">Your catalog is ready for a luxury launch. Create the first collection entry and begin curating premium inventory.</p>
-      <button type="button" onClick={onCreate} className="mt-6 inline-flex h-[46px] items-center justify-center rounded-[14px] bg-[#0F172A] px-5 text-sm font-semibold text-white transition duration-200 hover:bg-[#111827]">
+      <p className="mx-auto mt-3 max-w-lg text-sm leading-7 text-[#6B7280]">{readOnly ? "Products are available for inspection in the selected parent context." : "Your catalog is ready for a luxury launch. Create the first collection entry and begin curating premium inventory."}</p>
+      {!readOnly && <button type="button" onClick={onCreate} className="mt-6 inline-flex h-[46px] items-center justify-center rounded-[14px] bg-[#0F172A] px-5 text-sm font-semibold text-white transition duration-200 hover:bg-[#111827]">
         <Plus className="mr-2 h-4 w-4" /> Add First Product
-      </button>
+      </button>}
     </motion.div>
   );
 }
 
-function LuxuryPreviewDrawer({ product, onClose }: { product: ProductRecord | null; onClose: () => void }) {
+function LuxuryPreviewDrawer({ product, onClose, readOnly = false }: { product: ProductRecord | null; onClose: () => void; readOnly?: boolean }) {
   if (!product) return null;
 
   const gallery = product.images?.slice(0, 4) ?? [];
@@ -2016,7 +2359,7 @@ function LuxuryPreviewDrawer({ product, onClose }: { product: ProductRecord | nu
         <div className="mt-5 flex-1 overflow-y-auto pr-1">
           <div className="overflow-hidden rounded-[20px] border border-[#E5E7EB] bg-[#F8F9FB] p-2">
             {product.images?.[0] ? (
-              <img src={product.images[0]} alt={product.name} className="h-64 w-full rounded-[16px] object-cover" loading="lazy" />
+              <img src={resolveAssetUrl(product.images[0])} alt={product.name} className="h-64 w-full rounded-[16px] object-cover" loading="lazy" />
             ) : (
               <div className="flex h-64 items-center justify-center rounded-[16px] text-[#6B7280]">No image available</div>
             )}
@@ -2067,7 +2410,7 @@ function LuxuryPreviewDrawer({ product, onClose }: { product: ProductRecord | nu
             </div>
           </div>
           <div className="mt-4 flex gap-3">
-            <button type="button" onClick={() => onClose()} className="flex-1 rounded-[14px] border border-[#E5E7EB] bg-white px-4 py-3 text-sm font-semibold text-[#111827] transition duration-200 hover:bg-[#F8F9FB]">Quick edit</button>
+            {!readOnly && <button type="button" onClick={() => onClose()} className="flex-1 rounded-[14px] border border-[#E5E7EB] bg-white px-4 py-3 text-sm font-semibold text-[#111827] transition duration-200 hover:bg-[#F8F9FB]">Quick edit</button>}
             <button type="button" onClick={() => onClose()} className="flex-1 rounded-[14px] bg-[#0F172A] px-4 py-3 text-sm font-semibold text-white transition duration-200 hover:bg-[#111827]">Keep reviewing</button>
           </div>
         </div>
@@ -2076,214 +2419,9 @@ function LuxuryPreviewDrawer({ product, onClose }: { product: ProductRecord | nu
   );
 }
 
-function BulkProductImportModal({
-  open,
-  onClose,
-  onImported,
-  categoryNames,
-  brandNames,
-}: {
-  open: boolean;
-  onClose: () => void;
-  onImported: () => void;
-  categoryNames: string[];
-  brandNames: string[];
-}) {
-  const inputRef = useRef<HTMLInputElement>(null);
-  const zipInputRef = useRef<HTMLInputElement>(null);
-  const importInProgress = useRef(false);
-  const [file, setFile] = useState<File | null>(null);
-  const [zipFile, setZipFile] = useState<File | null>(null);
-  const [previewRows, setPreviewRows] = useState<BulkPreviewRow[]>([]);
-  const [fileError, setFileError] = useState("");
-  const [zipError, setZipError] = useState("");
-  const [parseError, setParseError] = useState("");
-  const [importError, setImportError] = useState("");
-  const [importResult, setImportResult] = useState<BulkImportResult | null>(null);
-  const [isParsing, setIsParsing] = useState(false);
-  const [isImporting, setIsImporting] = useState(false);
-  const [isDragging, setIsDragging] = useState(false);
-  const [isZipDragging, setIsZipDragging] = useState(false);
-  const validRowCount = previewRows.filter((row) => row.errors.length === 0).length;
-
-  const selectFile = async (candidate?: File) => {
-    if (!candidate || isImporting) return;
-    if (!/\.(csv|xlsx)$/i.test(candidate.name)) {
-      setFile(null);
-      setFileError("Choose a CSV or XLSX file to continue.");
-      setPreviewRows([]);
-      return;
-    }
-    setFile(candidate);
-    setFileError("");
-    setParseError("");
-    setImportError("");
-    setImportResult(null);
-    setPreviewRows([]);
-    setIsParsing(true);
-    try {
-      setPreviewRows(await parseBulkProductFile(candidate, categoryNames, brandNames));
-    } catch (error) {
-      setParseError(error instanceof Error ? error.message : "Unable to read this file.");
-    } finally {
-      setIsParsing(false);
-    }
-  };
-
-  const selectZip = (candidate?: File) => {
-    if (!candidate || isImporting) return;
-    setImportError("");
-    setImportResult(null);
-    if (!candidate.size || !/\.zip$/i.test(candidate.name)) {
-      setZipFile(null);
-      setZipError(candidate.size ? "Choose a ZIP file to continue." : "The selected ZIP file is empty.");
-      return;
-    }
-    setZipError("");
-    setZipFile(candidate);
-  };
-
-  const clearFile = () => {
-    if (isImporting) return;
-    setFile(null);
-    setFileError("");
-    setParseError("");
-    setPreviewRows([]);
-    if (inputRef.current) inputRef.current.value = "";
-  };
-
-  const clearZip = () => {
-    if (isImporting) return;
-    setZipFile(null);
-    setZipError("");
-    if (zipInputRef.current) zipInputRef.current.value = "";
-  };
-
-  const canImport = Boolean(file && zipFile && previewRows.length > 0 && validRowCount === previewRows.length
-    && !fileError && !zipError && !parseError && !isParsing && !isImporting);
-
-  const handleImport = async () => {
-    if (!canImport || !file || !zipFile || importInProgress.current) return;
-    importInProgress.current = true;
-    setIsImporting(true);
-    setImportError("");
-    setImportResult(null);
-    try {
-      const formData = new FormData();
-      formData.append("productFile", file);
-      formData.append("imagesZip", zipFile);
-      const response: unknown = await fetchAdmin("/products/bulk-import", { method: "POST", body: formData });
-      if (!isBulkImportResult(response)) throw new Error("Bulk import returned an unexpected response.");
-      setImportResult(response);
-      if (response.summary.created > 0) {
-        onImported();
-        setFile(null);
-        setZipFile(null);
-        setPreviewRows([]);
-        if (inputRef.current) inputRef.current.value = "";
-        if (zipInputRef.current) zipInputRef.current.value = "";
-      }
-    } catch (error) {
-      setImportError(error instanceof Error ? error.message : "Bulk product import failed.");
-    } finally {
-      importInProgress.current = false;
-      setIsImporting(false);
-    }
-  };
-
-  const closeModal = () => {
-    if (isImporting) return;
-    clearFile();
-    clearZip();
-    setImportError("");
-    setImportResult(null);
-    onClose();
-  };
-
-  return (
-    <Modal open={open} title="Bulk Add Products" onClose={closeModal} scrollable footer={
-      <div className="flex flex-col-reverse gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <p className="text-xs text-[#64748B]" aria-live="polite">
-          {isImporting ? "Importing products and images..." : importResult ? `${importResult.summary.created} products created.` : "Import is available when both files pass validation."}
-        </p>
-        <button type="button" onClick={importResult?.summary.created ? closeModal : () => void handleImport()}
-          disabled={!canImport && !importResult?.summary.created}
-          className="inline-flex h-[44px] items-center justify-center rounded-[14px] bg-[#0F172A] px-5 text-sm font-semibold text-white transition disabled:cursor-not-allowed disabled:opacity-40">
-          {isImporting ? "Importing..." : importResult?.summary.created ? "Done" : "Import products"}
-        </button>
-      </div>
-    }>
-      <div className="space-y-5">
-        <div className="flex flex-col gap-3 rounded-[18px] border border-[#E5E7EB] bg-[#F8F9FB] p-4 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <p className="text-sm font-semibold text-[#111827]">Start with the HASTON template</p>
-            <p className="mt-1 text-xs leading-5 text-[#64748B]">Use image filenames such as HST001-1.jpg|HST001-2.jpg and include the exact files in the ZIP.</p>
-          </div>
-          <button type="button" onClick={downloadBulkTemplate} className="inline-flex h-[42px] shrink-0 items-center justify-center gap-2 rounded-[14px] border border-[#D4AF37] bg-white px-4 text-sm font-semibold text-[#0F172A] hover:bg-[#FFF8E8]">
-            <Download className="h-4 w-4" /> Download template
-          </button>
-        </div>
-
-        <div role="button" tabIndex={0} onClick={() => inputRef.current?.click()}
-          onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") inputRef.current?.click(); }}
-          onDragEnter={(event) => { event.preventDefault(); setIsDragging(true); }}
-          onDragOver={(event) => event.preventDefault()} onDragLeave={() => setIsDragging(false)}
-          onDrop={(event) => { event.preventDefault(); setIsDragging(false); void selectFile(event.dataTransfer.files?.[0]); }}
-          className={`cursor-pointer rounded-[18px] border border-dashed p-6 text-center transition ${isDragging ? "border-[#D4AF37] bg-[#FFF8E8]" : "border-[#CBD5E1] bg-white hover:border-[#D4AF37]"}`}>
-          <input ref={inputRef} type="file" accept=".csv,.xlsx" className="hidden" onChange={(event) => void selectFile(event.target.files?.[0])} />
-          <Upload className="mx-auto h-5 w-5 text-[#0F172A]" />
-          <p className="mt-3 text-sm font-semibold text-[#111827]">{file ? file.name : "Choose or drop a CSV/XLSX product file"}</p>
-          <p className="mt-1 text-xs text-[#64748B]">{file ? `${formatFileSize(file.size)} · ${isParsing ? "Reading..." : "Ready for preview"}` : "CSV and Excel workbooks are parsed locally."}</p>
-          {file && <button type="button" onClick={(event) => { event.stopPropagation(); clearFile(); }} className="mt-2 text-xs font-semibold text-rose-700">Remove product file</button>}
-        </div>
-
-        <div className="space-y-3 rounded-[18px] border border-[#E5E7EB] bg-white p-4">
-          <div>
-            <p className="text-sm font-semibold text-[#111827]">Product images ZIP</p>
-            <p className="mt-1 text-xs leading-5 text-[#64748B]">The ZIP is uploaded with the spreadsheet when you import.</p>
-          </div>
-          <div role="button" tabIndex={0} onClick={() => zipInputRef.current?.click()}
-            onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") zipInputRef.current?.click(); }}
-            onDragEnter={(event) => { event.preventDefault(); setIsZipDragging(true); }}
-            onDragOver={(event) => event.preventDefault()} onDragLeave={() => setIsZipDragging(false)}
-            onDrop={(event) => { event.preventDefault(); setIsZipDragging(false); selectZip(event.dataTransfer.files?.[0]); }}
-            className={`cursor-pointer rounded-[16px] border border-dashed p-5 text-center transition ${isZipDragging ? "border-[#D4AF37] bg-[#FFF8E8]" : "border-[#CBD5E1] bg-[#F8F9FB] hover:border-[#D4AF37]"}`}>
-            <input ref={zipInputRef} type="file" accept=".zip" className="hidden" onChange={(event) => selectZip(event.target.files?.[0])} />
-            <p className="text-sm font-semibold text-[#111827]">{zipFile ? `${zipFile.name} · ${formatFileSize(zipFile.size)}` : "Choose or drop an images ZIP"}</p>
-          </div>
-          {zipFile && <button type="button" onClick={clearZip} className="text-xs font-semibold text-rose-700">Remove images ZIP</button>}
-        </div>
-
-        {(fileError || zipError || parseError || importError) && <p role="alert" className="rounded-[14px] border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{importError || fileError || zipError || parseError}</p>}
-
-        {importResult && <div role="status" aria-live="polite" className="space-y-2 rounded-[18px] border border-emerald-200 bg-emerald-50 p-4">
-          <p className="text-sm font-semibold text-[#111827]">Import result</p>
-          <p className="text-xs text-[#475569]">Total: {importResult.summary.total} · Valid: {importResult.summary.valid} · Failed: {importResult.summary.failed} · Created: {importResult.summary.created}</p>
-          {importResult.rows.map((row) => <p key={`${row.rowNumber}-${row.sku || row.slug || "row"}`} className="text-xs text-[#475569]">Row {row.rowNumber}: {row.sku || row.slug || "Product"} · {row.status}{row.errors.length ? ` · ${row.errors.join("; ")}` : ""}{row.warnings.length ? ` · ${row.warnings.join("; ")}` : ""}</p>)}
-        </div>}
-
-        <div className="rounded-[18px] border border-[#E5E7EB] bg-[#F8F9FB] p-4">
-          <p className="text-sm font-semibold text-[#111827]">Preview and validation</p>
-          <p className="mt-1 text-xs text-[#64748B]">Rows: {previewRows.length} · Valid: {validRowCount} · Errors: {previewRows.length - validRowCount} · Images ZIP: {zipFile ? "Ready" : "Not selected"}</p>
-        </div>
-
-        {previewRows.length > 0 && <div className="max-h-[280px] overflow-auto rounded-[18px] border border-[#E5E7EB] bg-white">
-          <table className="min-w-full text-left text-xs">
-            <thead className="sticky top-0 bg-[#F8F9FB] text-[10px] uppercase tracking-[0.16em] text-[#64748B]"><tr><th className="px-3 py-3">Row</th><th className="px-3 py-3">Product</th><th className="px-3 py-3">SKU</th><th className="px-3 py-3">Category</th><th className="px-3 py-3">Brand</th><th className="px-3 py-3">Images</th><th className="px-3 py-3">Validation</th></tr></thead>
-            <tbody>{previewRows.map((row) => <tr key={row.rowNumber} className={`border-t ${row.errors.length ? "bg-rose-50/60" : row.warnings.length ? "bg-amber-50/60" : "bg-white"}`}>
-              <td className="px-3 py-3">{row.rowNumber}</td><td className="px-3 py-3">{row.values.name || "—"}</td><td className="px-3 py-3">{row.values.sku || "—"}</td><td className="px-3 py-3">{row.values.category || "—"}</td><td className="px-3 py-3">{row.values.brand || "—"}</td><td className="px-3 py-3">{row.values.images || "—"}</td>
-              <td className="min-w-[220px] px-3 py-3">{row.errors.length ? row.errors.join("; ") : row.warnings.length ? row.warnings.join("; ") : "Ready"}</td>
-            </tr>)}</tbody>
-          </table>
-        </div>}
-        <p className="text-xs leading-5 text-[#64748B]">Category and brand values must match names available to the selected store. Required fields, numbers, references, duplicate SKUs/slugs, and image filenames are checked before import.</p>
-      </div>
-    </Modal>
-  );
-}
-
 export function ProductsPage(): JSX.Element {
   const navigate = useNavigate();
+  const { isParentContext } = useAdminContext();
   const [products, setProducts] = useState<ProductRecord[]>([]);
   const [categories, setCategories] = useState<{ id: number; name?: string }[]>([]);
   const [brands, setBrands] = useState<{ id: number; name?: string }[]>([]);
@@ -2515,8 +2653,7 @@ export function ProductsPage(): JSX.Element {
 
   const handleExport = async (format: "csv" | "xlsx") => {
     try {
-      const token = typeof window !== "undefined" ? window.localStorage.getItem("valerion.token") : null;
-      const res = await fetch(`/api/admin/export/products?format=${format}`, { headers: token ? { Authorization: `Bearer ${token}` } : undefined });
+      const res = await adminApiFetch(`/api/admin/export/products?format=${format}`);
       if (!res.ok) throw new Error("Export failed");
       const blob = await res.blob();
       const link = document.createElement("a");
@@ -2595,6 +2732,7 @@ export function ProductsPage(): JSX.Element {
           onCreate={() => navigate("/admin/products/add")}
           onImport={() => setIsBulkImportOpen(true)}
           onExport={() => void handleExport("csv")}
+          readOnly={isParentContext}
         />
 
         <LuxuryProductFilters
@@ -2616,6 +2754,7 @@ export function ProductsPage(): JSX.Element {
           onStatusChange={setStatusFilter}
           onPriceRangeChange={setPriceRange}
           onSortChange={setSortBy}
+          readOnly={isParentContext}
           onClear={() => {
             setQuery("");
             setCategoryFilter("");
@@ -2644,7 +2783,7 @@ export function ProductsPage(): JSX.Element {
           ) : error ? (
             <div className="rounded-[24px] border border-rose-200 bg-rose-50 p-10 text-center text-sm text-rose-700 shadow-[0_8px_30px_rgba(0,0,0,0.06)]">{error}</div>
           ) : filteredProducts.length === 0 ? (
-            <LuxuryEmptyState onCreate={() => navigate("/admin/products/add")} />
+            <LuxuryEmptyState onCreate={() => navigate("/admin/products/add")} readOnly={isParentContext} />
           ) : (
             <>
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-[24px] border border-[#E5E7EB] bg-[#FFFFFF] px-4 py-4 shadow-[0_8px_30px_rgba(0,0,0,0.06)]">
@@ -2654,9 +2793,9 @@ export function ProductsPage(): JSX.Element {
                 </div>
                 {selectedIds.length > 0 ? (
                   <div className="flex flex-wrap gap-2">
-                    <button type="button" onClick={bulkDelete} className="inline-flex h-[42px] items-center justify-center rounded-[14px] border border-rose-200 bg-rose-50 px-4 text-sm font-semibold text-rose-700 transition duration-200 hover:bg-rose-100">
+                    {!isParentContext && <button type="button" onClick={bulkDelete} className="inline-flex h-[42px] items-center justify-center rounded-[14px] border border-rose-200 bg-rose-50 px-4 text-sm font-semibold text-rose-700 transition duration-200 hover:bg-rose-100">
                       Delete selected
-                    </button>
+                    </button>}
                     <button type="button" onClick={() => setSelectedIds([])} className="inline-flex h-[42px] items-center justify-center rounded-[14px] border border-[#E5E7EB] bg-[#FFFFFF] px-4 text-sm font-semibold text-[#111827] transition duration-200 hover:bg-[#F8F9FB]">
                       Clear
                     </button>
@@ -2678,6 +2817,7 @@ export function ProductsPage(): JSX.Element {
                 onEdit={(product) => navigate(`/admin/products/${product.id}/edit`)}
                 onDuplicate={(product) => toast.success(`${product.name || "Product"} duplicated locally`) }
                 onArchive={(product) => toast.success(`${product.name || "Product"} archived`) }
+                readOnly={isParentContext}
                 pagination={{
                   page,
                   pageCount,
@@ -2730,6 +2870,7 @@ export function ProductsPage(): JSX.Element {
           onAssignCategory={handleAssignCategory}
           onExport={() => void handleExport("csv")}
           onDelete={bulkDelete}
+          readOnly={isParentContext}
         />
       </motion.div>
 
@@ -2741,14 +2882,57 @@ export function ProductsPage(): JSX.Element {
         brandNames={brandOptions}
       />
 
-      <LuxuryPreviewDrawer product={drawerProduct} onClose={() => setDrawerProduct(null)} />
+      <LuxuryPreviewDrawer product={drawerProduct} onClose={() => setDrawerProduct(null)} readOnly={isParentContext} />
     </div>
   );
 }
 
-export function ProductFormPage(): JSX.Element {
+function ParentProductInspection({ form, productId, onBack }: { form: ProductFormValues; productId?: string; onBack: () => void }) {
+  const fields = [
+    ["Product name", form.name || "Unnamed product"],
+    ["SKU", form.sku || "—"],
+    ["Slug", form.slug || "—"],
+    ["Price", form.price ? formatCurrency(Number(form.price)) : "—"],
+    ["Stock", form.countInStock || "0"],
+    ["Status", form.status || "—"],
+    ["Category", form.categoryId ? String(form.categoryId) : "—"],
+    ["Brand", form.brandId ? String(form.brandId) : "—"],
+  ];
+
+  return (
+    <section className="rounded-[30px] border border-[#E5E7EB] bg-white p-8 shadow-[0_18px_48px_-30px_rgba(4,30,66,0.18)]">
+      <div className="flex flex-col gap-4 border-b border-[#E5E7EB] pb-6 sm:flex-row sm:items-start sm:justify-between">
+        <div>
+          <p className="text-xs uppercase tracking-[0.32em] text-[#C9A227]">Parent context • Read only</p>
+          <h1 className="mt-2 text-2xl font-semibold text-[#081321]">{productId ? "Product inspection" : "Product management"}</h1>
+          <p className="mt-3 max-w-2xl text-sm leading-6 text-[#64748B]">Product data can be inspected from the House of Valerion parent context. Ecommerce changes are available from a concrete child store.</p>
+        </div>
+        <button type="button" onClick={onBack} className="rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-[#081321] transition hover:border-[#D4AF37] hover:bg-[#FFF8E8]">Back to products</button>
+      </div>
+      {productId ? (
+        <div className="mt-6 grid gap-4 sm:grid-cols-2">
+          {fields.map(([label, value]) => (
+            <div key={label} className="rounded-[18px] border border-slate-200 bg-[#F8FAFC] p-4">
+              <p className="text-xs uppercase tracking-[0.24em] text-[#64748B]">{label}</p>
+              <p className="mt-2 text-sm font-semibold text-[#081321]">{value}</p>
+            </div>
+          ))}
+          <div className="rounded-[18px] border border-slate-200 bg-[#F8FAFC] p-4 sm:col-span-2">
+            <p className="text-xs uppercase tracking-[0.24em] text-[#64748B]">Description</p>
+            <p className="mt-2 text-sm leading-6 text-[#475569]">{form.description || form.shortDescription || "No description available."}</p>
+          </div>
+        </div>
+      ) : (
+        <p className="mt-6 rounded-[18px] border border-dashed border-slate-300 bg-[#F8FAFC] p-6 text-sm text-[#475569]">Creating products is unavailable in the parent context. Select HASTON to manage the child catalogue.</p>
+      )}
+    </section>
+  );
+}
+
+export function ProductFormPage() {
   const { productId } = useParams<{ productId?: string }>();
   const navigate = useNavigate();
+  const { isParentContext } = useAdminContext();
   const isEdit = Boolean(productId);
   const [form, setForm] = useState<ProductFormValues>(DEFAULT_FORM);
   const [categories, setCategories] = useState<{ id: number; name?: string }[]>([]);
@@ -2796,13 +2980,15 @@ export function ProductFormPage(): JSX.Element {
               variants: Array.isArray(payload.variants)
                 ? payload.variants.map((variant: any, index: number) => ({
                     id: variant.id ? String(variant.id) : `variant-${index}`,
+                    sku: variant.sku || "",
                     size: variant.size || "",
                     color: variant.color || "",
+                    colorCode: variant.colorCode || "",
                     material: variant.material || "",
-                    stock: parseNumber(variant.stock),
-                    price: parseNumber(variant.price),
+                    stock: parseNumber(variant.quantityOnHand ?? variant.stock),
+                    price: parseNumber(variant.priceOverride ?? variant.price),
                   }))
-                : [{ id: "variant-1", size: "", color: "", material: "", stock: "", price: "" }],
+                : [{ id: "variant-1", sku: "", size: "", color: "", colorCode: "", material: "", stock: "", price: "" }],
               featured: Boolean(payload.featured),
               status: payload.status || "DRAFT",
               metaTitle: payload.metaTitle || "",
@@ -2850,7 +3036,7 @@ export function ProductFormPage(): JSX.Element {
   const addVariant = () => {
     setForm((current) => ({
       ...current,
-      variants: [...current.variants, { id: `variant-${Date.now()}`, size: "", color: "", material: "", stock: "", price: "" }],
+      variants: [...current.variants, { id: `variant-${Date.now()}`, sku: "", size: "", color: "", colorCode: "", material: "", stock: "", price: "" }],
     }));
   };
 
@@ -2930,11 +3116,14 @@ export function ProductFormPage(): JSX.Element {
         tags: form.tags.split(",").map((tag) => tag.trim()).filter(Boolean),
         images: cleanImages,
         variants: form.variants.map((variant) => ({
+          ...(Number.isInteger(Number(variant.id)) && Number(variant.id) > 0 ? { id: Number(variant.id) } : {}),
+          ...(variant.sku.trim() ? { sku: variant.sku.trim() } : {}),
           size: variant.size.trim(),
           color: variant.color.trim(),
+          colorCode: variant.colorCode.trim(),
           material: variant.material.trim(),
-          stock: Number(variant.stock) || 0,
-          price: Number(variant.price) || 0,
+          stock: variant.stock.trim() ? Number(variant.stock) : null,
+          price: variant.price.trim() ? Number(variant.price) : null,
         })),
         featured: form.featured,
         status: targetStatus,
@@ -2999,6 +3188,10 @@ export function ProductFormPage(): JSX.Element {
 
   if (error) {
     return <ErrorState message={error} />;
+  }
+
+  if (isParentContext) {
+    return <ParentProductInspection form={form} productId={productId} onBack={() => navigate("/admin/products")} />;
   }
 
   return (
@@ -3123,7 +3316,7 @@ export function ProductFormPage(): JSX.Element {
                   <span className="font-semibold">{field.label}</span>
                   <div className="relative">
                     <input
-                      value={form[field.key as keyof ProductFormValues]}
+                      value={String(form[field.key as keyof ProductFormValues] ?? "")}
                       onChange={(event) => updateForm(field.key as keyof ProductFormValues, event.target.value)}
                       placeholder={field.label}
                       className={`w-full rounded-[18px] border px-4 py-3 pr-12 text-sm text-[#081321] outline-none transition focus:border-[#C9A227] ${validationErrors[field.key as string] ? "border-rose-300 bg-rose-50" : "border-slate-200 bg-white"}`}
@@ -3154,7 +3347,7 @@ export function ProductFormPage(): JSX.Element {
                 <label key={field.key} className="space-y-2 text-sm text-[#081321]">
                   <span className="font-semibold">{field.label}</span>
                   <input
-                    value={form[field.key as keyof ProductFormValues]}
+                    value={String(form[field.key as keyof ProductFormValues] ?? "")}
                     onChange={(event) => updateForm(field.key as keyof ProductFormValues, event.target.value)}
                     type="number"
                     min="0"
@@ -3265,7 +3458,7 @@ export function ProductFormPage(): JSX.Element {
             <div className="mt-6 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
               {form.images.map((image) => (
                 <div key={image.id} className="group overflow-hidden rounded-[24px] border border-slate-200 bg-white shadow-sm">
-                  <img src={image.url} alt="Product" className="h-48 w-full object-cover" />
+                  <img src={resolveAssetUrl(image.url)} alt="Product" className="h-48 w-full object-cover" />
                   <div className="space-y-3 p-4">
                     <button
                       type="button"
@@ -3315,10 +3508,12 @@ export function ProductFormPage(): JSX.Element {
                       Remove
                     </button>
                   </div>
-                  <div className="grid gap-4 lg:grid-cols-5">
+                  <div className="grid gap-4 lg:grid-cols-6">
                     {[
+                      { label: "Variant SKU", field: "sku" },
                       { label: "Size", field: "size" },
                       { label: "Color", field: "color" },
+                      { label: "Color code", field: "colorCode", placeholder: "#000000" },
                       { label: "Material", field: "material" },
                     ].map((item) => (
                       <label key={item.field} className="space-y-2 text-sm text-[#081321]">
@@ -3326,7 +3521,9 @@ export function ProductFormPage(): JSX.Element {
                         <input
                           value={variant[item.field as keyof ProductVariant]}
                           onChange={(event) => updateVariant(variant.id, item.field as keyof ProductVariant, event.target.value)}
-                          placeholder={item.label}
+                          placeholder={item.placeholder || item.label}
+                          maxLength={item.field === "colorCode" ? 7 : undefined}
+                          pattern={item.field === "colorCode" ? "^#[0-9a-fA-F]{6}$" : undefined}
                           className="w-full rounded-[18px] border border-slate-200 bg-white px-4 py-3 text-sm text-[#081321] outline-none transition focus:border-[#C9A227]"
                         />
                       </label>
@@ -3451,7 +3648,7 @@ export function ProductFormPage(): JSX.Element {
             <div className="space-y-3">
               <p className="text-xs uppercase tracking-[0.32em] text-[#C9A227]">Preview</p>
               <div className="overflow-hidden rounded-[24px] bg-[#F8F9FB]">
-                <img src={form.images.find((image) => image.featured)?.url || form.images[0]?.url || "https://via.placeholder.com/520x320?text=No+image"} alt="Featured product" className="h-40 w-full object-cover" />
+                <img src={resolveAssetUrl(form.images.find((image) => image.featured)?.url || form.images[0]?.url || "https://via.placeholder.com/520x320?text=No+image")} alt="Featured product" className="h-40 w-full object-cover" />
               </div>
               <div>
                 <p className="text-sm uppercase tracking-[0.28em] text-[#64748B]">{form.categoryId ? categories.find((item) => item.id === form.categoryId)?.name : "No category"}</p>
@@ -3512,7 +3709,7 @@ export function ProductFormPage(): JSX.Element {
   );
 }
 
-export function ProductDetailsPage(): JSX.Element {
+export function ProductDetailsPage() {
   const navigate = useNavigate();
   return (
     <div className="rounded-[28px] bg-white p-8 shadow-[0_30px_80px_-40px_rgba(15,23,42,0.12)]">
@@ -3593,7 +3790,8 @@ function createBrandDraft(seed?: Partial<BrandRecord>): BrandFormState {
   };
 }
 
-export function BrandsPage(): JSX.Element {
+export function BrandsPage() {
+  const { isParentContext } = useAdminContext();
   const [brands, setBrands] = useState<BrandRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -3615,6 +3813,13 @@ export function BrandsPage(): JSX.Element {
   const [confirmAction, setConfirmAction] = useState<{ type: "delete" | "archive" | "duplicate"; brand: BrandRecord | null }>({ type: "delete", brand: null });
   const [activity, setActivity] = useState<Array<{ id: number; title: string; detail: string; time: string }>>([]);
   const [cropMode, setCropMode] = useState("center");
+
+  useEffect(() => {
+    if (isParentContext) {
+      setComposerOpen(false);
+      setConfirmAction({ type: "delete", brand: null });
+    }
+  }, [isParentContext]);
 
   const defaultBrands = useMemo<BrandRecord[]>(() => [
     {
@@ -3824,6 +4029,7 @@ export function BrandsPage(): JSX.Element {
   };
 
   const openCreateComposer = () => {
+    if (isParentContext) return;
     setMode("create");
     setEditingBrand(null);
     setDraft(createBrandDraft());
@@ -3831,6 +4037,7 @@ export function BrandsPage(): JSX.Element {
   };
 
   const openEditComposer = (brand: BrandRecord) => {
+    if (isParentContext) return;
     setMode("edit");
     setEditingBrand(brand);
     setDraft(createBrandDraft(brand));
@@ -4014,7 +4221,7 @@ export function BrandsPage(): JSX.Element {
             <p className="text-[11px] font-semibold uppercase tracking-[0.36em] text-[#D4AF37]">HOUSE OF VALERION</p>
             <h2 className="mt-3 text-3xl font-semibold tracking-[-0.02em] text-[#0A1931]" style={{ fontFamily: '"Playfair Display", "Georgia", serif' }}>Brands</h2>
             <p className="mt-3 text-lg font-medium text-[#0A1931]">Luxury brand management</p>
-            <p className="mt-2 text-sm leading-7 text-[#64748B]">Manage premium fashion brands, brand identity, product collections and merchandising across the entire catalogue with an executive-grade control surface.</p>
+            <p className="mt-2 text-sm leading-7 text-[#64748B]">{isParentContext ? "Parent context • Read only. Inspect brand data across active child-store brand scope." : "Manage premium fashion brands, brand identity, product collections and merchandising across the entire catalogue with an executive-grade control surface."}</p>
           </div>
           <div className="rounded-[24px] border border-[#E5E7EB] bg-[#F8FAFC] px-4 py-3 text-sm text-[#64748B]">
             {new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}
@@ -4164,9 +4371,9 @@ export function BrandsPage(): JSX.Element {
         </div>
         <div className="flex flex-wrap gap-2">
           <button type="button" onClick={resetFilters} className="rounded-full border border-[#E5E7EB] bg-white px-3 py-2 text-sm font-semibold text-[#0A1931] transition hover:border-[#D4AF37] hover:bg-[#FFF8E8]">Reset</button>
-          <button type="button" onClick={handleImport} className="rounded-full border border-[#E5E7EB] bg-white px-3 py-2 text-sm font-semibold text-[#0A1931] transition hover:border-[#D4AF37] hover:bg-[#FFF8E8]">Import</button>
+          {!isParentContext && <button type="button" onClick={handleImport} className="rounded-full border border-[#E5E7EB] bg-white px-3 py-2 text-sm font-semibold text-[#0A1931] transition hover:border-[#D4AF37] hover:bg-[#FFF8E8]">Import</button>}
           <button type="button" onClick={() => handleQuickAction("export")} className="rounded-full border border-[#E5E7EB] bg-white px-3 py-2 text-sm font-semibold text-[#0A1931] transition hover:border-[#D4AF37] hover:bg-[#FFF8E8]">Export</button>
-          <button type="button" onClick={openCreateComposer} className="rounded-full bg-[#0A1931] px-3 py-2 text-sm font-semibold text-white transition hover:bg-[#102B4F]">Create brand</button>
+          {!isParentContext && <button type="button" onClick={openCreateComposer} className="rounded-full bg-[#0A1931] px-3 py-2 text-sm font-semibold text-white transition hover:bg-[#102B4F]">Create brand</button>}
         </div>
       </div>
 
@@ -4230,12 +4437,14 @@ export function BrandsPage(): JSX.Element {
                     <td className="px-4 py-4"><span className={`inline-flex rounded-full border px-2.5 py-1 text-xs font-semibold ${getFeatureTone(brand.featured)}`}>{brand.featured ? "Featured" : "Standard"}</span></td>
                     <td className="px-4 py-4 text-[#64748B]">{formatDateLabel(brand.updatedAt)}</td>
                     <td className="px-4 py-4">
-                      <div className="flex gap-2">
-                        <button type="button" onClick={() => openEditComposer(brand)} className="rounded-full border border-[#E5E7EB] bg-white p-2 text-[#0A1931] transition hover:border-[#D4AF37] hover:bg-[#FFF8E8]" title="Edit"><Edit className="h-4 w-4" /></button>
-                        <button type="button" onClick={() => setConfirmAction({ type: "duplicate", brand })} className="rounded-full border border-[#E5E7EB] bg-white p-2 text-[#0A1931] transition hover:border-[#D4AF37] hover:bg-[#FFF8E8]" title="Duplicate"><Copy className="h-4 w-4" /></button>
-                        <button type="button" onClick={() => setConfirmAction({ type: "archive", brand })} className="rounded-full border border-[#E5E7EB] bg-white p-2 text-[#0A1931] transition hover:border-[#D4AF37] hover:bg-[#FFF8E8]" title="Archive"><Archive className="h-4 w-4" /></button>
-                        <button type="button" onClick={() => setConfirmAction({ type: "delete", brand })} className="rounded-full border border-rose-200 bg-white p-2 text-rose-600 transition hover:bg-rose-50" title="Delete"><Trash2 className="h-4 w-4" /></button>
-                      </div>
+                      {!isParentContext ? (
+                        <div className="flex gap-2">
+                          <button type="button" onClick={() => openEditComposer(brand)} className="rounded-full border border-[#E5E7EB] bg-white p-2 text-[#0A1931] transition hover:border-[#D4AF37] hover:bg-[#FFF8E8]" title="Edit"><Edit className="h-4 w-4" /></button>
+                          <button type="button" onClick={() => setConfirmAction({ type: "duplicate", brand })} className="rounded-full border border-[#E5E7EB] bg-white p-2 text-[#0A1931] transition hover:border-[#D4AF37] hover:bg-[#FFF8E8]" title="Duplicate"><Copy className="h-4 w-4" /></button>
+                          <button type="button" onClick={() => setConfirmAction({ type: "archive", brand })} className="rounded-full border border-[#E5E7EB] bg-white p-2 text-[#0A1931] transition hover:border-[#D4AF37] hover:bg-[#FFF8E8]" title="Archive"><Archive className="h-4 w-4" /></button>
+                          <button type="button" onClick={() => setConfirmAction({ type: "delete", brand })} className="rounded-full border border-rose-200 bg-white p-2 text-rose-600 transition hover:bg-rose-50" title="Delete"><Trash2 className="h-4 w-4" /></button>
+                        </div>
+                      ) : null}
                     </td>
                   </tr>
                 ))}
@@ -4268,7 +4477,7 @@ export function BrandsPage(): JSX.Element {
                     </div>
                     <div className="mt-4 flex flex-wrap gap-2">
                       <button type="button" onClick={() => setSelectedBrand(brand)} className="rounded-full border border-[#E5E7EB] bg-white px-3 py-2 text-xs font-semibold text-[#0A1931] transition hover:border-[#D4AF37] hover:bg-[#FFF8E8]">View</button>
-                      <button type="button" onClick={() => openEditComposer(brand)} className="rounded-full border border-[#E5E7EB] bg-white px-3 py-2 text-xs font-semibold text-[#0A1931] transition hover:border-[#D4AF37] hover:bg-[#FFF8E8]">Edit</button>
+                      {!isParentContext && <button type="button" onClick={() => openEditComposer(brand)} className="rounded-full border border-[#E5E7EB] bg-white px-3 py-2 text-xs font-semibold text-[#0A1931] transition hover:border-[#D4AF37] hover:bg-[#FFF8E8]">Edit</button>}
                     </div>
                   </div>
                 </motion.div>
@@ -4345,9 +4554,9 @@ export function BrandsPage(): JSX.Element {
               <div className="rounded-[24px] border border-[#E5E7EB] bg-white p-5">
                 <p className="text-[10px] font-semibold uppercase tracking-[0.32em] text-[#D4AF37]">Quick actions</p>
                 <div className="mt-4 grid gap-2">
-                  <button type="button" onClick={() => handleQuickAction("assign", selectedBrand)} className="rounded-full border border-[#E5E7EB] bg-[#F8FAFC] px-3 py-2 text-left text-sm font-semibold text-[#0A1931] transition hover:border-[#D4AF37] hover:bg-[#FFF8E8]">Assign products</button>
-                  <button type="button" onClick={openCreateComposer} className="rounded-full border border-[#E5E7EB] bg-[#F8FAFC] px-3 py-2 text-left text-sm font-semibold text-[#0A1931] transition hover:border-[#D4AF37] hover:bg-[#FFF8E8]">Create brand</button>
-                  <button type="button" onClick={() => handleQuickAction("seo")} className="rounded-full border border-[#E5E7EB] bg-[#F8FAFC] px-3 py-2 text-left text-sm font-semibold text-[#0A1931] transition hover:border-[#D4AF37] hover:bg-[#FFF8E8]">Generate SEO</button>
+                  {!isParentContext && <button type="button" onClick={() => handleQuickAction("assign", selectedBrand)} className="rounded-full border border-[#E5E7EB] bg-[#F8FAFC] px-3 py-2 text-left text-sm font-semibold text-[#0A1931] transition hover:border-[#D4AF37] hover:bg-[#FFF8E8]">Assign products</button>}
+                  {!isParentContext && <button type="button" onClick={openCreateComposer} className="rounded-full border border-[#E5E7EB] bg-[#F8FAFC] px-3 py-2 text-left text-sm font-semibold text-[#0A1931] transition hover:border-[#D4AF37] hover:bg-[#FFF8E8]">Create brand</button>}
+                  {!isParentContext && <button type="button" onClick={() => handleQuickAction("seo")} className="rounded-full border border-[#E5E7EB] bg-[#F8FAFC] px-3 py-2 text-left text-sm font-semibold text-[#0A1931] transition hover:border-[#D4AF37] hover:bg-[#FFF8E8]">Generate SEO</button>}
                 </div>
               </div>
             </div>
@@ -4362,12 +4571,12 @@ export function BrandsPage(): JSX.Element {
           </div>
           <h3 className="mt-6 text-2xl font-semibold text-[#0A1931]">No brands yet</h3>
           <p className="mx-auto mt-3 max-w-md text-sm leading-7 text-[#64748B]">Launch your first luxury brand experience and begin building a premium portfolio for your editorial storefront.</p>
-          <button type="button" onClick={openCreateComposer} className="mt-6 rounded-full bg-[#0A1931] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[#102B4F]">Create brand</button>
+          {!isParentContext && <button type="button" onClick={openCreateComposer} className="mt-6 rounded-full bg-[#0A1931] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[#102B4F]">Create brand</button>}
         </motion.div>
       ) : null}
 
       <AnimatePresence>
-        {composerOpen ? (
+        {composerOpen && !isParentContext ? (
           <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 z-50 flex items-center justify-center bg-[#0A1931]/70 px-4 py-8 backdrop-blur-sm">
             <motion.div initial={{ y: 20, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: 12, opacity: 0 }} className="max-h-[92vh] w-full max-w-6xl overflow-auto rounded-[32px] border border-[#E5E7EB] bg-white p-6 shadow-[0_40px_120px_-30px_rgba(10,25,49,0.5)]">
               <div className="flex flex-wrap items-start justify-between gap-4">
@@ -4546,9 +4755,14 @@ export function BrandsPage(): JSX.Element {
               <div className="mt-6 flex justify-end gap-3">
                 <button type="button" onClick={() => setConfirmAction({ type: confirmAction.type, brand: null })} className="rounded-full border border-[#E5E7EB] bg-[#F8FAFC] px-4 py-2 text-sm font-semibold text-[#0A1931] transition hover:border-[#D4AF37] hover:bg-[#FFF8E8]">Cancel</button>
                 <button type="button" onClick={() => {
-                  if (confirmAction.type === "delete") handleDelete(confirmAction.brand);
-                  if (confirmAction.type === "archive") handleArchive(confirmAction.brand);
-                  if (confirmAction.type === "duplicate") handleDuplicate(confirmAction.brand);
+                  const selectedBrand = confirmAction.brand;
+                  if (!selectedBrand) {
+                    setConfirmAction({ type: confirmAction.type, brand: null });
+                    return;
+                  }
+                  if (confirmAction.type === "delete") handleDelete(selectedBrand);
+                  if (confirmAction.type === "archive") handleArchive(selectedBrand);
+                  if (confirmAction.type === "duplicate") handleDuplicate(selectedBrand);
                 }} className={`rounded-full px-4 py-2 text-sm font-semibold text-white transition ${confirmAction.type === "delete" ? "bg-rose-600 hover:bg-rose-700" : "bg-[#0A1931] hover:bg-[#102B4F]"}`}>
                   {confirmAction.type === "delete" ? "Delete" : confirmAction.type === "archive" ? "Archive" : "Duplicate"}
                 </button>

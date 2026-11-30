@@ -31,6 +31,8 @@ import {
   YAxis,
 } from "recharts";
 import { toast } from "sonner";
+import { adminApiFetch } from "@/lib/admin-api";
+import { useAdminContext } from "@/lib/admin-context";
 import InventoryTable from "./InventoryTable";
 import type { InventoryItem, SortKey } from "./types";
 
@@ -61,12 +63,6 @@ const formatDate = (value: string) =>
 const formatHeaderDate = () =>
   new Intl.DateTimeFormat("en-GB", { weekday: "long", day: "numeric", month: "short", year: "numeric" }).format(new Date());
 
-const deriveStatus = (stock: number, reorderLevel: number) => {
-  if (stock <= 0) return "OUT_OF_STOCK" as const;
-  if (stock <= reorderLevel) return "LOW_STOCK" as const;
-  return "IN_STOCK" as const;
-};
-
 type AdminInventoryProduct = {
   id: number;
   name?: string | null;
@@ -82,12 +78,25 @@ type AdminInventoryProduct = {
   price?: number | null;
 };
 
+type AdminInventoryResponse = {
+  items: unknown[];
+  lowStockThreshold?: number;
+  inventorySummary?: {
+    totalStock?: number;
+    lowStock?: number;
+    outOfStock?: number;
+    restockedToday?: number;
+  };
+  inventoryDistribution?: Array<{ name: string; stock: number }>;
+  stockByProduct?: Array<{ name: string; stock: number }>;
+};
+
 function normalizeInventoryResponse(payload: unknown): InventoryItem[] {
   if (!payload || typeof payload !== "object" || !Array.isArray((payload as { items?: unknown }).items)) {
     throw new Error("Inventory response was invalid.");
   }
 
-  const response = payload as { items: unknown[]; lowStockThreshold?: number };
+  const response = payload as AdminInventoryResponse;
   const defaultReorderLevel = Number(response.lowStockThreshold) || 10;
   return response.items.map((value) => {
     if (!value || typeof value !== "object") throw new Error("Inventory response contained an invalid product.");
@@ -118,18 +127,17 @@ function normalizeInventoryResponse(payload: unknown): InventoryItem[] {
   });
 }
 
-function fetchAdmin(path: string, options: RequestInit = {}) {
-  const token = typeof window !== "undefined" ? window.localStorage.getItem("valerion.token") : null;
-  const headers = new Headers(options.headers || {});
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  if (!headers.has("Content-Type") && options.body && typeof options.body === "string") {
-    headers.set("Content-Type", "application/json");
-  }
-  return fetch(`/api/admin${path}`, { ...options, headers }).then(async (response) => {
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data?.message || "Admin request failed");
-    return data;
-  });
+function deriveStatus(currentStock: number, reorderLevel: number): InventoryItem["status"] {
+  if (currentStock <= 0) return "OUT_OF_STOCK";
+  if (currentStock <= reorderLevel) return "LOW_STOCK";
+  return "IN_STOCK";
+}
+
+async function fetchAdminInventory(): Promise<unknown> {
+  const response = await adminApiFetch("/api/admin/inventory");
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body?.message || "Unable to load inventory");
+  return body;
 }
 
 const defaultValueTrend = [
@@ -201,7 +209,7 @@ class InventoryErrorBoundary extends Component<{ title: string; children: ReactN
   }
 }
 
-function InventoryHeader({ value, onSearch, pageSearch }: { value: string; onSearch: (value: string) => void; pageSearch: string }) {
+function InventoryHeader({ value, onSearch, pageSearch, isParentContext }: { value: string; onSearch: (value: string) => void; pageSearch: string; isParentContext: boolean }) {
   return (
     <div className="rounded-[18px] border border-[#E7EBF3] bg-white p-6 shadow-[0_16px_40px_-24px_rgba(9,30,66,0.16)]">
       <div className="flex flex-col gap-6 xl:flex-row xl:items-center xl:justify-between">
@@ -209,7 +217,7 @@ function InventoryHeader({ value, onSearch, pageSearch }: { value: string; onSea
           <p className="text-sm uppercase tracking-[0.28em] text-[#94A3B8]">Inventory management</p>
           <div>
             <h1 className="text-3xl font-semibold text-[#0A1931]">Inventory dashboard</h1>
-            <p className="mt-2 max-w-2xl text-sm leading-6 text-[#64748B]">Track stock across the catalog, adjust inventory levels, and keep low-stock items under control.</p>
+            <p className="mt-2 max-w-2xl text-sm leading-6 text-[#64748B]">{isParentContext ? "Parent context • Read only. Inspect inventory across active child-store inventory scope." : "Track stock across the catalog, adjust inventory levels, and keep low-stock items under control."}</p>
           </div>
         </div>
         <div className="grid w-full gap-4 sm:grid-cols-[1fr_auto] xl:w-auto xl:grid-cols-[minmax(260px,420px)_auto]">
@@ -520,6 +528,7 @@ const tooltipStyle = {
 };
 
 export default function InventoryDashboard() {
+  const { isParentContext, selectedStoreSlug } = useAdminContext();
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [pageSearch, setPageSearch] = useState("");
   const [tableSearch, setTableSearch] = useState("");
@@ -543,7 +552,7 @@ export default function InventoryDashboard() {
       setIsLoading(true);
       setLoadError("");
       try {
-        const payload = await fetchAdmin("/inventory");
+        const payload = await fetchAdminInventory();
         const items = normalizeInventoryResponse(payload);
         if (!cancelled) setInventory(items);
       } catch (error) {
@@ -555,7 +564,13 @@ export default function InventoryDashboard() {
 
     void loadInventory();
     return () => { cancelled = true; };
-  }, [reloadVersion]);
+  }, [reloadVersion, selectedStoreSlug]);
+
+  useEffect(() => {
+    if (isParentContext) {
+      setMenuOpenId(null);
+    }
+  }, [isParentContext]);
 
   useEffect(() => setPage(1), [tableSearch, warehouseFilter, categoryFilter, statusFilter, pageSize]);
 
@@ -713,7 +728,7 @@ export default function InventoryDashboard() {
   return (
     <div className="min-h-screen bg-[#F8FAFC] px-4 py-6 sm:px-6 lg:px-8">
       <div className="mx-auto max-w-[1440px] space-y-6">
-        <InventoryHeader value={formatHeaderDate()} onSearch={setPageSearch} pageSearch={pageSearch} />
+        <InventoryHeader value={formatHeaderDate()} onSearch={setPageSearch} pageSearch={pageSearch} isParentContext={isParentContext} />
 
         <section className="grid gap-5 xl:grid-cols-6">
           {cardStats.map((card) => (
@@ -756,9 +771,9 @@ export default function InventoryDashboard() {
                 <h2 className="mt-3 text-2xl font-semibold text-[#0A1931]">Inventory table</h2>
               </div>
               <div className="flex flex-wrap items-center gap-3">
-                <button type="button" className="inline-flex h-12 items-center justify-center rounded-[16px] border border-[#E7EBF3] bg-[#F8FAFC] px-4 text-sm font-semibold text-[#0A1931] transition hover:border-[#2563EB]">Bulk Actions</button>
-                <button type="button" className="inline-flex h-12 items-center justify-center rounded-[16px] border border-[#E7EBF3] bg-white px-4 text-sm font-semibold text-[#0A1931] transition hover:border-[#2563EB]">Export Selected</button>
-                <button type="button" className="inline-flex h-12 items-center justify-center rounded-[16px] border border-[#FEE2E2] bg-[#FEF2F2] px-4 text-sm font-semibold text-[#B91C1C] transition hover:bg-[#FEE2E2]">Delete Selected</button>
+                {!isParentContext && <button type="button" className="inline-flex h-12 items-center justify-center rounded-[16px] border border-[#E7EBF3] bg-[#F8FAFC] px-4 text-sm font-semibold text-[#0A1931] transition hover:border-[#2563EB]">Bulk Actions</button>}
+                {!isParentContext && <button type="button" className="inline-flex h-12 items-center justify-center rounded-[16px] border border-[#E7EBF3] bg-white px-4 text-sm font-semibold text-[#0A1931] transition hover:border-[#2563EB]">Export Selected</button>}
+                {!isParentContext && <button type="button" className="inline-flex h-12 items-center justify-center rounded-[16px] border border-[#FEE2E2] bg-[#FEF2F2] px-4 text-sm font-semibold text-[#B91C1C] transition hover:bg-[#FEE2E2]">Delete Selected</button>}
               </div>
             </div>
             <div className="mt-6">

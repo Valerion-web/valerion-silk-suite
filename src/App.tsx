@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { BrowserRouter, Routes, Route, useLocation } from "react-router-dom";
+import { BrowserRouter, Navigate, Routes, Route, useLocation } from "react-router-dom";
 
 import { Navbar } from "@/components/site/Navbar";
 import { Footer } from "@/components/site/Footer";
@@ -21,6 +21,7 @@ import TrackOrder from "@/routes/track-order";
 import Wishlist from "@/routes/wishlist";
 import Contact from "@/routes/contact";
 import AdminRoutePage from "@/routes/admin.tsx";
+import AdminLogin from "@/routes/admin-login";
 
 const queryClient = new QueryClient();
 
@@ -56,12 +57,21 @@ export default App;
 
 function AppShell() {
   const { pathname } = useLocation();
+  const isAdminHost =
+    typeof window !== "undefined" &&
+    window.location.hostname === "admin.haston.in";
+
+  if (pathname === "/" && isAdminHost) {
+    return <Navigate to="/admin/login" replace />;
+  }
+
   const isAdminRoute = pathname.startsWith("/admin");
 
   if (isAdminRoute) {
     return (
       <div className="min-h-screen overflow-visible bg-background">
         <Routes>
+          <Route path="/admin/login" element={<AdminLogin />} />
           <Route path="/" element={<Index />} />
           <Route path="/about" element={<About />} />
           <Route path="/shop" element={<Shop />} />
