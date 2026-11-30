@@ -814,6 +814,11 @@ export const assertNoUnresolvedCheckoutPayment = async (tx, req, exceptPaymentId
       OR: [
         { provider: 'COD', status: 'PENDING_COLLECTION' },
         { provider: 'RAZORPAY', orderId: null, status: { in: ['CREATED', 'AUTHORIZED', 'CAPTURED'] } },
+        {
+          provider: 'RAZORPAY',
+          status: { in: ['CREATED', 'AUTHORIZED', 'CAPTURED'] },
+          order: { is: { status: 'AWAITING_PAYMENT' } },
+        },
       ],
     },
     select: { id: true, provider: true, status: true },
@@ -1049,6 +1054,175 @@ const totalsFromPaymentSnapshot = async (tx, req, snapshot) => {
     couponCode: coupon?.code ?? null,
     subtotalBeforeDiscount: subtotal,
   }
+}
+
+const finalizedOrderStatuses = new Set(['PLACED', 'PENDING', 'PROCESSING', 'PACKED', 'SHIPPED', 'DELIVERED'])
+
+const legacyOrderConflict = (message) => Object.assign(new Error(message), { statusCode: 409 })
+
+const amountInPaise = (value) => {
+  const amount = Number(value)
+  const scaled = amount * 100
+  const paise = Math.round(scaled)
+  return Number.isFinite(amount) && Number.isSafeInteger(paise) && Math.abs(scaled - paise) < 1e-6
+    ? paise
+    : null
+}
+
+export const finalizeAwaitingPaymentOrder = async (tx, { orderId, userId, storeId, payment }) => {
+  const order = await tx.order.findFirst({
+    where: { id: orderId, userId, storeId },
+    include: { items: { include: { product: true, variant: true } } },
+  })
+  if (!order) throw legacyOrderConflict('The Payment Order could not be found')
+  if (order.status !== 'AWAITING_PAYMENT') {
+    if (finalizedOrderStatuses.has(order.status)) return { order, finalized: false }
+    throw legacyOrderConflict('Order cannot be finalized from its current status')
+  }
+
+  const paymentAmount = amountInPaise(payment?.amount)
+  const orderAmount = amountInPaise(order.totalPrice)
+  if (payment?.provider !== 'RAZORPAY'
+    || payment.orderId !== order.id
+    || payment.userId !== order.userId
+    || payment.storeId !== order.storeId
+    || payment.currency !== 'INR'
+    || order.currency !== 'INR'
+    || paymentAmount === null
+    || paymentAmount <= 0
+    || paymentAmount !== orderAmount) {
+    throw legacyOrderConflict('Payment amount does not match the saved Order')
+  }
+  if (!Array.isArray(order.items) || order.items.length === 0) {
+    throw legacyOrderConflict('The saved Order has no items to finalize')
+  }
+
+  const claimed = await tx.order.updateMany({
+    where: { id: order.id, userId, storeId, status: 'AWAITING_PAYMENT' },
+    data: { status: 'PLACED' },
+  })
+  if (claimed.count !== 1) {
+    const currentOrder = await tx.order.findFirst({
+      where: { id: order.id, userId, storeId },
+    })
+    if (currentOrder && finalizedOrderStatuses.has(currentOrder.status)) {
+      return { order: currentOrder, finalized: false }
+    }
+    throw legacyOrderConflict('Order status changed while finalizing payment')
+  }
+
+  for (const item of order.items) {
+    if (!Number.isSafeInteger(item.quantity) || item.quantity < 1
+      || !Number.isFinite(Number(item.price)) || Number(item.price) < 0
+      || !item.product || item.product.storeId !== storeId || item.product.status !== 'ACTIVE') {
+      throw legacyOrderConflict('The saved Order contains an invalid or unavailable item')
+    }
+
+    if (item.variantId !== null) {
+      if (!item.variant || item.variant.productId !== item.productId || item.variant.status !== 'ACTIVE') {
+        throw legacyOrderConflict('The saved Order contains an invalid or unavailable variant')
+      }
+      const updated = await tx.productVariant.updateMany({
+        where: {
+          id: item.variantId,
+          productId: item.productId,
+          status: 'ACTIVE',
+          quantityOnHand: { gte: item.quantity },
+        },
+        data: { quantityOnHand: { decrement: item.quantity } },
+      })
+      if (updated.count !== 1) throw legacyOrderConflict('Stock changed while finalizing Order')
+    } else {
+      const updated = await tx.product.updateMany({
+        where: {
+          id: item.productId,
+          storeId,
+          status: 'ACTIVE',
+          countInStock: { gte: item.quantity },
+        },
+        data: { countInStock: { decrement: item.quantity } },
+      })
+      if (updated.count !== 1) throw legacyOrderConflict('Stock changed while finalizing Order')
+    }
+
+    await tx.stockHistory.create({
+      data: {
+        productId: item.productId,
+        variantId: item.variantId,
+        change: -item.quantity,
+        mode: 'SALE',
+        reason: 'Customer order',
+        referenceId: String(order.id),
+      },
+    })
+  }
+
+  await tx.cartItem.deleteMany({
+    where: {
+      cart: { userId, storeId },
+      OR: order.items.map((item) => ({
+        productId: item.productId,
+        variantId: item.variantId,
+        quantity: item.quantity,
+      })),
+    },
+  })
+
+  if (order.couponId !== null) {
+    const coupon = await tx.coupon.findFirst({
+      where: { id: order.couponId, storeId },
+      select: { id: true, code: true, usageLimit: true, userUsageLimit: true },
+    })
+    if (!coupon || (order.couponCode && coupon.code !== order.couponCode)) {
+      throw legacyOrderConflict('The saved Order coupon could not be verified')
+    }
+
+    const discountAmount = Number(order.discountAmount ?? 0)
+    if (!Number.isFinite(discountAmount) || discountAmount < 0) {
+      throw legacyOrderConflict('The saved Order coupon discount is invalid')
+    }
+    const existingUsage = await tx.couponUsage.findUnique({
+      where: { couponId_userId_orderId: { couponId: coupon.id, userId, orderId: order.id } },
+    })
+    if (existingUsage) {
+      if (amountInPaise(existingUsage.amountDiscounted ?? 0) !== amountInPaise(discountAmount)) {
+        throw legacyOrderConflict('The saved Order coupon usage does not match its discount')
+      }
+    } else {
+      const usageClaim = await tx.coupon.updateMany({
+        where: {
+          id: coupon.id,
+          storeId,
+          ...(coupon.usageLimit == null ? {} : { usageCount: { lt: coupon.usageLimit } }),
+        },
+        data: { usageCount: { increment: 1 } },
+      })
+      if (usageClaim.count !== 1) throw legacyOrderConflict('Coupon usage limit was reached before Order finalization')
+
+      if (coupon.userUsageLimit != null) {
+        const userUsageCount = await tx.couponUsage.count({ where: { couponId: coupon.id, userId } })
+        if (userUsageCount >= coupon.userUsageLimit) {
+          throw legacyOrderConflict('Coupon user usage limit was reached before Order finalization')
+        }
+      }
+      await tx.couponUsage.create({
+        data: { couponId: coupon.id, userId, orderId: order.id, amountDiscounted: discountAmount },
+      })
+    }
+  } else if (order.couponCode) {
+    throw legacyOrderConflict('The saved Order coupon reference is incomplete')
+  }
+
+  await tx.orderStatusHistory.create({
+    data: {
+      orderId: order.id,
+      status: 'PLACED',
+      note: 'Order placed by customer',
+      changedById: userId,
+    },
+  })
+
+  return { order: { ...order, status: 'PLACED' }, finalized: true }
 }
 
 export const finalizeOrderFromCart = async (tx, req, { idempotencyKey = null, requireIdempotency = false, checkoutSnapshot = null } = {}) => {

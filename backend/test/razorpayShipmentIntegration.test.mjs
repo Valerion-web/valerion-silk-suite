@@ -81,7 +81,10 @@ const prismaFacade = {
       const snapshot = structuredClone(activeState)
       activeState.transactionCalls += 1
       const tx = {
-        $queryRaw: async () => [],
+        $queryRaw: async () => {
+          if (activeState.queryRawError) throw activeState.queryRawError
+          return []
+        },
         payment: {
           findFirst: async ({ where } = {}) => findPayment(where),
           updateMany: async ({ where = {}, data }) => {
@@ -96,6 +99,9 @@ const prismaFacade = {
                 .find((payment) => payment?.paymentAttemptKey === where.userId_storeId_paymentAttemptKey.paymentAttemptKey) ?? null)
               : activeState.payment
           ),
+          findMany: async ({ where } = {}) => [activeState.codPayment, activeState.payment]
+            .filter((payment) => payment && matchesPaymentWhere(payment, where))
+            .map((payment) => structuredClone(payment)),
           create: async ({ data }) => {
             if ([activeState.codPayment, activeState.payment]
               .some((payment) => payment?.paymentAttemptKey === data.paymentAttemptKey)) {
@@ -114,6 +120,11 @@ const prismaFacade = {
         },
         order: {
           findUnique: async () => null,
+          findFirst: async ({ where } = {}) => activeState.orders.find((order) => (
+            order.id === where?.id
+            && order.userId === where?.userId
+            && order.storeId === where?.storeId
+          )) ?? null,
         },
         shipment: {
           upsert: async (args) => {
@@ -167,12 +178,13 @@ const prismaFacade = {
       try {
         return await callback(tx)
       } catch (error) {
-        activeState.payment = snapshot.payment
-        activeState.codPayment = snapshot.codPayment
-        activeState.ordersFinalized = snapshot.ordersFinalized
-        activeState.shipments = snapshot.shipments
-        activeState.refunds = snapshot.refunds
-        activeState.rolledBackTransactions += 1
+        const transactionCalls = activeState.transactionCalls
+        const rolledBackTransactions = activeState.rolledBackTransactions + 1
+        const shipmentQueueCalls = activeState.shipmentQueueCalls
+        activeState = snapshot
+        activeState.transactionCalls = transactionCalls
+        activeState.rolledBackTransactions = rolledBackTransactions
+        activeState.shipmentQueueCalls = shipmentQueueCalls
         throw error
       }
     })
@@ -248,6 +260,19 @@ mock.module(new URL('../controllers/customerCommerceController.js', import.meta.
         created: finalizedOrderCreated,
       }
     },
+    finalizeAwaitingPaymentOrder: async (_tx, { orderId, payment }) => {
+      const order = activeState.orders.find((candidate) => candidate.id === orderId)
+      if (!order) return { order: { id: orderId, status: 'PLACED' }, finalized: false }
+      if (order.status !== 'AWAITING_PAYMENT') return { order, finalized: false }
+      if (payment.amount !== order.totalPrice) throw Object.assign(new Error('amount mismatch'), { statusCode: 409 })
+      order.status = 'PLACED'
+      activeState.ordersFinalized += 1
+      activeState.legacySideEffects.inventoryDecrements.push(...order.items)
+      activeState.legacySideEffects.cartRemovals.push(...order.items)
+      activeState.legacySideEffects.couponUsages.push(order.couponId)
+      activeState.legacySideEffects.statusHistory.push({ orderId, status: 'PLACED' })
+      return { order, finalized: true }
+    },
   },
 })
 mock.module(new URL('../services/razorpayService.js', import.meta.url).href, {
@@ -267,7 +292,11 @@ mock.module(new URL('../services/razorpayService.js', import.meta.url).href, {
   },
 })
 
-const { createRazorpayOrder, verifyRazorpayPayment } = await import('../controllers/razorpayController.js')
+const {
+  createLegacyRazorpayOrder,
+  createRazorpayOrder,
+  verifyRazorpayPayment,
+} = await import('../controllers/razorpayController.js')
 const { createRazorpayWebhookHandler, createWebhookProcessor } = await import('../controllers/razorpayWebhookController.js')
 
 const invokeCapturedWebhook = async (eventId = 'evt_capture') => {
@@ -387,7 +416,14 @@ const prepare = ({ failQueue = false, queueFailures = 0, orderCreation = false }
   activeState = {
     payment: orderCreation ? null : initialPayment(),
     codPayment: null,
+    orders: [],
     ordersFinalized: 0,
+    legacySideEffects: {
+      inventoryDecrements: [],
+      cartRemovals: [],
+      couponUsages: [],
+      statusHistory: [],
+    },
     shipments: [],
     shipmentQueueCalls: [],
     events: [],
@@ -396,6 +432,7 @@ const prepare = ({ failQueue = false, queueFailures = 0, orderCreation = false }
     nextRefundId: 1,
     transactionCalls: 0,
     rolledBackTransactions: 0,
+    queryRawError: null,
   }
   transactionTail = Promise.resolve()
   queueFailuresRemaining = failQueue ? Number.POSITIVE_INFINITY : queueFailures
@@ -602,6 +639,181 @@ test('browser verification before capture webhook finalizes one Order and Shipme
   assert.equal(activeState.payment.orderId, 44)
   assert.equal(activeState.ordersFinalized, 1)
   assert.equal(activeState.shipments.length, 1)
+})
+
+const prepareLegacyLinkedOrder = () => {
+  prepare()
+  activeState.payment.orderId = 44
+  activeState.orders.push({
+    id: 44,
+    status: 'AWAITING_PAYMENT',
+    totalPrice: 23,
+    couponId: 7,
+    items: [{ productId: 8, variantId: 18, quantity: 1, price: 23 }],
+  })
+}
+
+test('legacy order-first Razorpay checkout uses the saved Order and preserves orderId responses', async () => {
+  prepare({ orderCreation: true })
+  activeState.orders.push({
+    id: 44,
+    userId: 11,
+    storeId: 22,
+    status: 'AWAITING_PAYMENT',
+    totalPrice: 23,
+    currency: 'INR',
+    idempotencyKey: 'legacy-checkout-key',
+    couponId: null,
+    items: [{ productId: 8, variantId: 18, quantity: 1, price: 23 }],
+  })
+  const request = {
+    user: { id: 11 },
+    store: { id: 22 },
+    body: { orderId: 44, amount: 0.01 },
+  }
+  const response = makeResponse()
+  let nextError = null
+
+  await createLegacyRazorpayOrder(request, response, (error) => { nextError = error })
+
+  assert.equal(nextError, null)
+  assert.equal(response.statusCode, 201)
+  assert.equal(response.body.orderId, 44)
+  assert.equal(response.body.amount, 2300)
+  assert.equal(activeState.payment.orderId, 44)
+  assert.equal(activeState.payment.amount, 23)
+  assert.equal(activeState.payment.checkoutSnapshot, undefined)
+  assert.equal(providerOrderCalls, 1)
+
+  const retryResponse = makeResponse()
+  await createLegacyRazorpayOrder(request, retryResponse, (error) => { nextError = error })
+  assert.equal(nextError, null)
+  assert.equal(retryResponse.statusCode, 200)
+  assert.equal(retryResponse.body.orderId, 44)
+  assert.equal(providerOrderCalls, 1)
+
+  const verificationRequest = makeRequest()
+  verificationRequest.body.paymentId = activeState.payment.id
+  verificationRequest.body.razorpay_order_id = activeState.payment.providerOrderId
+  const verificationResponse = makeResponse()
+  await verifyRazorpayPayment(verificationRequest, verificationResponse)
+
+  assert.equal(verificationResponse.statusCode, 200)
+  assert.equal(verificationResponse.body.orderId, 44)
+  assert.equal(activeState.orders[0].status, 'PLACED')
+  assert.equal(activeState.ordersFinalized, 1)
+})
+
+test('verification finalizes an already-linked legacy AWAITING_PAYMENT Order from persisted data', async () => {
+  prepareLegacyLinkedOrder()
+  const request = makeRequest()
+  request.body.items = [{ productId: 99, quantity: 500, price: 0.01 }]
+  const response = makeResponse()
+
+  await verifyRazorpayPayment(request, response)
+
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(response.body, { success: true, orderId: 44, paymentStatus: 'AUTHORIZED' })
+  assert.equal(activeState.orders[0].status, 'PLACED')
+  assert.equal(activeState.payment.status, 'AUTHORIZED')
+  assert.equal(activeState.payment.orderId, 44)
+  assert.equal(activeState.ordersFinalized, 1)
+  assert.deepEqual(activeState.legacySideEffects, {
+    inventoryDecrements: [{ productId: 8, variantId: 18, quantity: 1, price: 23 }],
+    cartRemovals: [{ productId: 8, variantId: 18, quantity: 1, price: 23 }],
+    couponUsages: [7],
+    statusHistory: [{ orderId: 44, status: 'PLACED' }],
+  })
+})
+
+test('repeat verification does not finalize an already-placed legacy Order twice', async () => {
+  prepareLegacyLinkedOrder()
+  const firstResponse = makeResponse()
+  const retryResponse = makeResponse()
+
+  await verifyRazorpayPayment(makeRequest(), firstResponse)
+  await verifyRazorpayPayment(makeRequest(), retryResponse)
+
+  assert.equal(firstResponse.statusCode, 200)
+  assert.equal(retryResponse.statusCode, 200)
+  assert.equal(activeState.ordersFinalized, 1)
+  assert.equal(activeState.legacySideEffects.statusHistory.length, 1)
+  assert.equal(activeState.legacySideEffects.inventoryDecrements.length, 1)
+  assert.equal(activeState.legacySideEffects.couponUsages.length, 1)
+  assert.equal(activeState.shipments.length, 1)
+})
+
+test('concurrent verification retries finalize a legacy Order once', async () => {
+  prepareLegacyLinkedOrder()
+  const firstResponse = makeResponse()
+  const secondResponse = makeResponse()
+
+  await Promise.all([
+    verifyRazorpayPayment(makeRequest(), firstResponse),
+    verifyRazorpayPayment(makeRequest(), secondResponse),
+  ])
+
+  assert.equal(firstResponse.statusCode, 200)
+  assert.equal(secondResponse.statusCode, 200)
+  assert.equal(activeState.orders[0].status, 'PLACED')
+  assert.equal(activeState.ordersFinalized, 1)
+  assert.equal(activeState.legacySideEffects.inventoryDecrements.length, 1)
+  assert.equal(activeState.legacySideEffects.cartRemovals.length, 1)
+  assert.equal(activeState.legacySideEffects.couponUsages.length, 1)
+  assert.equal(activeState.legacySideEffects.statusHistory.length, 1)
+})
+
+test('legacy finalization and payment claim roll back when shipment queuing fails', async () => {
+  prepareLegacyLinkedOrder()
+  queueFailuresRemaining = 1
+  const response = makeResponse()
+
+  await verifyRazorpayPayment(makeRequest(), response)
+
+  assert.equal(response.statusCode, 500)
+  assert.equal(activeState.orders[0].status, 'AWAITING_PAYMENT')
+  assert.equal(activeState.payment.status, 'CREATED')
+  assert.equal(activeState.payment.providerPaymentId, null)
+  assert.equal(activeState.ordersFinalized, 0)
+  assert.deepEqual(activeState.legacySideEffects, {
+    inventoryDecrements: [],
+    cartRemovals: [],
+    couponUsages: [],
+    statusHistory: [],
+  })
+  assert.deepEqual(activeState.shipments, [])
+})
+
+test('maps wrapped P2010 PostgreSQL serialization failures to a retryable conflict', async () => {
+  prepareLegacyLinkedOrder()
+  activeState.queryRawError = Object.assign(new Error('Raw query failed'), {
+    code: 'P2010',
+    meta: {
+      driverAdapterError: {
+        cause: { originalCode: '40001' },
+      },
+    },
+  })
+  const response = makeResponse()
+
+  await verifyRazorpayPayment(makeRequest(), response)
+
+  assert.equal(response.statusCode, 409)
+  assert.deepEqual(response.body, {
+    message: 'Order finalization is in progress; retry verification',
+  })
+  assert.equal(activeState.rolledBackTransactions, 1)
+  assert.equal(activeState.orders[0].status, 'AWAITING_PAYMENT')
+  assert.equal(activeState.payment.status, 'CREATED')
+  assert.equal(activeState.payment.providerPaymentId, null)
+  assert.equal(activeState.ordersFinalized, 0)
+  assert.deepEqual(activeState.legacySideEffects, {
+    inventoryDecrements: [],
+    cartRemovals: [],
+    couponUsages: [],
+    statusHistory: [],
+  })
+  assert.deepEqual(activeState.shipments, [])
 })
 
 test('concurrent browser verification and capture webhook converge idempotently', async () => {

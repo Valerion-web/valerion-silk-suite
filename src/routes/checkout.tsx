@@ -500,7 +500,7 @@ function createRazorpayCheckoutFlow({
       try {
         response = await requestWithTimeout(
           request,
-          "/api/payments/razorpay/verify",
+          "/api/payments/razorpay/v2/verify",
           {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -655,7 +655,7 @@ function createRazorpayCheckoutFlow({
         try {
           response = await requestWithTimeout(
             request,
-            "/api/payments/razorpay/order",
+            "/api/payments/razorpay/v2/order",
             {
               method: "POST",
               headers: { "Content-Type": "application/json" },

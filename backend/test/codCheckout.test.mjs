@@ -28,7 +28,36 @@ mock.module(new URL('../services/shipmentQueue.js', import.meta.url).href, {
   },
 })
 
-const { createCodOrder, getCodEligibility } = await import('../controllers/customerCommerceController.js')
+const {
+  assertNoUnresolvedCheckoutPayment,
+  createCodOrder,
+  getCodEligibility,
+} = await import('../controllers/customerCommerceController.js')
+
+test('snapshot checkout treats a legacy Payment linked to an AWAITING_PAYMENT Order as unresolved', async () => {
+  let whereClause
+  const tx = {
+    payment: {
+      findFirst: async ({ where }) => {
+        whereClause = where
+        const detectsAwaitingLegacyOrder = where.OR.some((condition) => (
+          condition.provider === 'RAZORPAY'
+          && condition.order?.is?.status === 'AWAITING_PAYMENT'
+        ))
+        return detectsAwaitingLegacyOrder ? { id: 77, provider: 'RAZORPAY', status: 'CREATED' } : null
+      },
+    },
+  }
+
+  await assert.rejects(
+    assertNoUnresolvedCheckoutPayment(tx, { user: { id: 11 }, store: { id: 22 } }),
+    (error) => error.statusCode === 409 && /previous payment attempt is unresolved/.test(error.message),
+  )
+  assert.ok(whereClause.OR.some((condition) => (
+    condition.provider === 'RAZORPAY'
+    && condition.order?.is?.status === 'AWAITING_PAYMENT'
+  )))
+})
 
 const makeState = (price = 100, stock = 5) => ({
   nextCartId: 1,
