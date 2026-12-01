@@ -9,6 +9,7 @@ import {
   finalizeOrderFromCart,
   lockCustomerCheckout,
 } from './customerCommerceController.js'
+import { normalizeCheckoutAddress } from '../services/checkoutAddress.js'
 import {
   createRazorpayOrder as createProviderOrder,
   findRazorpayOrderByReceipt,
@@ -283,6 +284,15 @@ export const createRazorpayOrder = async (req, res, next) => {
   }
 
   try {
+    const shippingAddress = normalizeCheckoutAddress(req.body?.shippingAddress)
+    const checkoutRequest = {
+      ...req,
+      body: {
+        ...req.body,
+        shippingAddress,
+        billingAddress: req.body?.billingAddress || shippingAddress,
+      },
+    }
     const expectedCart = normalizeExpectedCart(req.body?.expectedCart)
     let attemptResult
     try {
@@ -292,7 +302,7 @@ export const createRazorpayOrder = async (req, res, next) => {
           where: { userId_storeId_paymentAttemptKey: { userId: req.user.id, storeId: req.store.id, paymentAttemptKey } },
         })
         if (existingAttempt) {
-          await assertPaymentCheckoutSnapshotMatchesRequest(tx, req, existingAttempt)
+          await assertPaymentCheckoutSnapshotMatchesRequest(tx, checkoutRequest, existingAttempt)
           assertExpectedCartMatches(expectedCart, existingAttempt.checkoutSnapshot?.items ?? [])
           await assertNoUnresolvedCheckoutPayment(tx, req, existingAttempt.id)
           if (isTerminalPaymentStatus(existingAttempt.status) && !isRecoverableProviderCreationFailure(existingAttempt)) {
@@ -315,12 +325,12 @@ export const createRazorpayOrder = async (req, res, next) => {
 
         await assertNoUnresolvedCheckoutPayment(tx, req)
 
-        const totals = await calculateTotals(tx, req, req.body?.couponCode)
+        const totals = await calculateTotals(tx, checkoutRequest, req.body?.couponCode)
         assertExpectedCartMatches(expectedCart, totals.cart?.items ?? [])
         const amountInPaise = Math.round(totals.total * 100)
         if (!Number.isSafeInteger(amountInPaise) || amountInPaise < 1) throw Object.assign(new Error('Cart total is not payable'), { statusCode: 400 })
 
-        const checkoutSnapshot = createPaymentCheckoutSnapshot(totals, req, idempotencyKey)
+        const checkoutSnapshot = createPaymentCheckoutSnapshot(totals, checkoutRequest, idempotencyKey)
         const payment = await tx.payment.create({
           data: {
             userId: req.user.id,
@@ -342,7 +352,7 @@ export const createRazorpayOrder = async (req, res, next) => {
         where: { userId_storeId_paymentAttemptKey: { userId: req.user.id, storeId: req.store.id, paymentAttemptKey } },
       })
       if (!existingAttempt) throw paymentConflict('Another payment attempt for this checkout is being created')
-      await prisma.$transaction((tx) => assertPaymentCheckoutSnapshotMatchesRequest(tx, req, existingAttempt))
+      await prisma.$transaction((tx) => assertPaymentCheckoutSnapshotMatchesRequest(tx, checkoutRequest, existingAttempt))
       if (existingAttempt.idempotencyKey !== idempotencyKey || (isTerminalPaymentStatus(existingAttempt.status) && !isRecoverableProviderCreationFailure(existingAttempt))) {
         throw paymentConflict('paymentAttemptKey is associated with an incompatible or terminal attempt')
       }

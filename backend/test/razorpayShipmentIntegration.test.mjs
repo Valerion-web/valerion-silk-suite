@@ -246,12 +246,14 @@ mock.module(new URL('../controllers/customerCommerceController.js', import.meta.
       },
       total: 23,
     }),
-    createPaymentCheckoutSnapshot: () => ({
+    createPaymentCheckoutSnapshot: (_totals, req) => ({
       version: 1,
       total: 23,
       currency: 'INR',
       cartId: 66,
       items: [{ cartItemId: 70, productId: 8, variantId: 18, quantity: 1 }],
+      shippingAddress: JSON.stringify(req.body.shippingAddress),
+      billingAddress: JSON.stringify(req.body.billingAddress),
     }),
     finalizeOrderFromCart: async () => {
       if (finalizedOrderCreated) activeState.ordersFinalized += 1
@@ -409,6 +411,17 @@ const makeRazorpayOrderRequest = () => ({
     idempotencyKey: 'checkout-test-key',
     paymentAttemptKey: 'razorpay-new-attempt',
     expectedCart: [{ productId: 8, variantId: 18, quantity: 1 }],
+    shippingAddress: {
+      name: '  Test Recipient ',
+      phone: '+91 9876543210',
+      email: 'recipient@example.test',
+      line1: '  1 Main Street ',
+      line2: null,
+      city: 'Mumbai',
+      state: 'Maharashtra',
+      postalCode: '400001',
+      country: 'India',
+    },
   },
 })
 
@@ -496,6 +509,46 @@ test('rejects Razorpay creation when the backend cart changed after synchronizat
   assert.match(nextError.message, /cart changed after synchronization/)
   assert.equal(activeState.payment, null)
   assert.equal(providerOrderCalls, 0)
+})
+
+test('rejects prepaid checkout with an incomplete shipping address before creating records', async () => {
+  prepare({ orderCreation: true })
+  const request = makeRazorpayOrderRequest()
+  delete request.body.shippingAddress.city
+
+  const { nextError } = await invokeOrder(request)
+
+  assert.equal(nextError?.statusCode, 400)
+  assert.match(nextError.message, /valid shipping contact and address details/)
+  assert.equal(activeState.transactionCalls, 0)
+  assert.equal(activeState.payment, null)
+  assert.equal(providerOrderCalls, 0)
+})
+
+test('creates prepaid checkout with a normalized shipping address and billing fallback', async () => {
+  prepare({ orderCreation: true })
+
+  const { response, nextError } = await invokeOrder()
+
+  assert.equal(nextError, null)
+  assert.equal(response.statusCode, 201)
+  assert.equal(activeState.transactionCalls, 1)
+  assert.equal(providerOrderCalls, 1)
+  assert.deepEqual(JSON.parse(activeState.payment.checkoutSnapshot.shippingAddress), {
+    name: 'Test Recipient',
+    phone: '+91 9876543210',
+    email: 'recipient@example.test',
+    line1: '1 Main Street',
+    line2: null,
+    city: 'Mumbai',
+    state: 'Maharashtra',
+    postalCode: '400001',
+    country: 'India',
+  })
+  assert.equal(
+    activeState.payment.checkoutSnapshot.billingAddress,
+    activeState.payment.checkoutSnapshot.shippingAddress,
+  )
 })
 
 test('serializes competing Razorpay attempts from separate sessions', async () => {
