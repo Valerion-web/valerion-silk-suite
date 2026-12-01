@@ -232,6 +232,22 @@ test('new Google identity creates a CUSTOMER in the current store with an unusab
   ])
 })
 
+test('concurrent Google requests sharing a nonce create one account and issue one session', async () => {
+  const database = makeDatabase()
+  const nonceStore = createGoogleNonceStore()
+  nonceStore.issue(testNonce)
+  const handler = createHandler(database, nonceStore)
+  const responses = [makeResponse(), makeResponse()]
+
+  await Promise.all(responses.map((response) => handler(makeRequest(), response)))
+
+  assert.deepEqual(responses.map(({ statusCode }) => statusCode).sort(), [200, 401])
+  assert.equal(database.state.users.length, 1)
+  assert.equal(database.state.identities.length, 1)
+  assert.equal(responses.filter((response) => response.cookies.token).length, 1)
+  assert.equal(nonceStore.has(testNonce), false)
+})
+
 test('invalid Google token is rejected', async () => {
   const response = makeResponse()
   const handler = makeHandler(makeDatabase(), undefined, async () => { throw new Error('invalid signature') })

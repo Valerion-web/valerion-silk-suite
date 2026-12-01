@@ -28,14 +28,14 @@ const createToken = (user) => {
     return jwt.sign({ id: user.id, email: user.email, role: user.role }, secret, {
       expiresIn: getJwtExpiresIn(),
     })
-  } catch (error) {
+  } catch {
     throw new Error('Authentication failed')
   }
 }
 
 const sanitizeUser = (user) => ({
   id: user.id,
-  email: user.email,
+  email: user.email ?? null,
   name: user.name || '',
   role: user.role,
   createdAt: user.createdAt,
@@ -52,6 +52,11 @@ const setAuthCookie = (res, token) => {
     sameSite: isProduction ? 'none' : 'lax',
     maxAge: 7 * 24 * 60 * 60 * 1000,
   })
+}
+
+export const issueAuthSession = (user, res, token = createToken(user)) => {
+  setAuthCookie(res, token)
+  return sanitizeUser(user)
 }
 
 const googleNonceCookieOptions = () => {
@@ -211,7 +216,7 @@ export const createLoginUserHandler = ({ prismaClient = prisma } = {}) => async 
     }
 
     if (!user.password) {
-      res.status(500)
+      res.status(401)
       throw new Error('Authentication failed')
     }
 
@@ -228,16 +233,15 @@ export const createLoginUserHandler = ({ prismaClient = prisma } = {}) => async 
       throw new Error('Authentication failed')
     }
 
-    let token
+    let sanitizedUser
     try {
-      token = createToken(user)
+      sanitizedUser = issueAuthSession(user, res)
     } catch (tokenErr) {
       res.status(500)
       throw new Error('Authentication failed')
     }
 
-    setAuthCookie(res, token)
-    res.status(200).json({ user: sanitizeUser(user), message: 'Login successful' })
+    res.status(200).json({ user: sanitizedUser, message: 'Login successful' })
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Internal server error'
     if (!res.headersSent) {
@@ -277,20 +281,14 @@ const googleAccountConflict = (res) => res.status(409).json({
   message: 'An account may already exist for this Google email. Sign in with the existing account before linking Google.',
 })
 
-const completeGoogleLogin = (user, res, nonce, nonceStore) => {
+const completeGoogleLogin = (user, res) => {
   let token
   try {
     token = createToken(user)
   } catch {
     return res.status(500).json({ message: 'Google authentication failed' })
   }
-  if (!nonceStore.consume(nonce)) {
-    clearGoogleNonceCookie(res)
-    return res.status(401).json({ message: 'Google authentication failed' })
-  }
-  clearGoogleNonceCookie(res)
-  setAuthCookie(res, token)
-  return res.status(200).json({ user: sanitizeUser(user), message: 'Login successful' })
+  return res.status(200).json({ user: issueAuthSession(user, res, token), message: 'Login successful' })
 }
 
 export const createGoogleLoginHandler = ({ prismaClient = prisma, verifyCredential = verifyGoogleIdToken, nonceStore = googleNonceStore } = {}) => async (req, res) => {
@@ -320,10 +318,11 @@ export const createGoogleLoginHandler = ({ prismaClient = prisma, verifyCredenti
   if (!isUsableGooglePayload(payload, clientId, nonce)) {
     return res.status(401).json({ message: 'Google authentication failed' })
   }
-  if (!nonceStore.has(nonce)) {
+  if (!nonceStore.consume(nonce)) {
     clearGoogleNonceCookie(res)
     return res.status(401).json({ message: 'Google authentication failed' })
   }
+  clearGoogleNonceCookie(res)
 
   const providerSubject = payload.sub.trim()
   const email = payload.email.trim().toLowerCase()
@@ -334,7 +333,7 @@ export const createGoogleLoginHandler = ({ prismaClient = prisma, verifyCredenti
       if (!isCustomerInCurrentStore(identity.user, req)) {
         return res.status(401).json({ message: 'Google authentication failed' })
       }
-      return completeGoogleLogin(identity.user, res, nonce, nonceStore)
+      return completeGoogleLogin(identity.user, res)
     }
 
     const existingUser = await prismaClient.user.findUnique({ where: { email } })
@@ -362,7 +361,7 @@ export const createGoogleLoginHandler = ({ prismaClient = prisma, verifyCredenti
       return createdUser
     })
 
-    return completeGoogleLogin(user, res, nonce, nonceStore)
+    return completeGoogleLogin(user, res)
   } catch (error) {
     if (error?.code === 'P2002') {
       try {
@@ -371,7 +370,7 @@ export const createGoogleLoginHandler = ({ prismaClient = prisma, verifyCredenti
           if (!isCustomerInCurrentStore(racedIdentity.user, req)) {
             return res.status(401).json({ message: 'Google authentication failed' })
           }
-          return completeGoogleLogin(racedIdentity.user, res, nonce, nonceStore)
+          return completeGoogleLogin(racedIdentity.user, res)
         }
 
         const racedEmail = await prismaClient.user.findUnique({ where: { email } })

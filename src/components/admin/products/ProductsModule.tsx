@@ -441,9 +441,13 @@ async function parseBulkProductFile(file: File, categoryNames: string[], brandNa
   const XLSX = await import("xlsx");
   const workbook = XLSX.read(await file.arrayBuffer(), { type: "array", raw: false });
   const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
+  if (!firstSheet) throw new Error("The selected file contains no worksheet.");
   const matrix = XLSX.utils.sheet_to_json<unknown[]>(firstSheet, { header: 1, defval: "", raw: false });
   const headerRow = matrix[0] || [];
   const headers = headerRow.map(canonicalizeBulkHeader);
+  if (!headers.length || !headers.some((header) => bulkTemplateHeaders.includes(header))) {
+    throw new Error("The first row must contain product template column names.");
+  }
   const categorySet = new Set(categoryNames.map((name) => name.trim().toLowerCase()));
   const brandSet = new Set(brandNames.map((name) => name.trim().toLowerCase()));
   const rows = matrix.slice(1).map((row, index) => ({ row, rowNumber: index + 2 })).filter(({ row }) => row.some((cell) => normalizeBulkValue(cell))).map(({ row, rowNumber }) => {
@@ -2415,7 +2419,7 @@ function LuxuryPreviewDrawer({ product, onClose, readOnly = false }: { product: 
   );
 }
 
-export function ProductsPage() {
+export function ProductsPage(): JSX.Element {
   const navigate = useNavigate();
   const { isParentContext } = useAdminContext();
   const [products, setProducts] = useState<ProductRecord[]>([]);
@@ -3506,6 +3510,7 @@ export function ProductFormPage() {
                   </div>
                   <div className="grid gap-4 lg:grid-cols-6">
                     {[
+                      { label: "Variant SKU", field: "sku" },
                       { label: "Size", field: "size" },
                       { label: "Color", field: "color" },
                       { label: "Color code", field: "colorCode", placeholder: "#000000" },

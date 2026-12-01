@@ -8,6 +8,7 @@ import PremiumDashboardPage from "@/components/admin/PremiumDashboard";
 import AdminLayout from "@/components/admin/AdminLayout";
 import InventoryDashboard from "@/components/admin/inventory/InventoryDashboard";
 import InventoryModule from "@/components/admin/inventory/InventoryModule";
+import ShipmentManagementPanel from "@/components/admin/ShipmentManagementPanel";
 import {
   BrandsPage as BrandsModulePage,
   ProductDetailsPage as ProductDetailsModulePage,
@@ -104,6 +105,20 @@ type OrderRecord = {
     note?: string | null;
     changedBy?: { id?: number; name?: string; email?: string } | null;
   }>;
+  shipment?: {
+    id?: number;
+    status?: string;
+    attemptCount?: number;
+    shiprocketOrderId?: string | null;
+    shiprocketShipmentId?: string | null;
+    packageWeightKg?: string | number | null;
+    packageLengthCm?: string | number | null;
+    packageBreadthCm?: string | number | null;
+    packageHeightCm?: string | number | null;
+    packageConfirmedAt?: string | null;
+    packageConfirmedById?: number | null;
+    packageConfirmedBy?: { id: number; name?: string | null } | null;
+  } | null;
 };
 
 type CategoryRecord = {
@@ -132,7 +147,7 @@ type CategoryRecord = {
 type UserRecord = {
   id: number;
   name?: string;
-  email?: string;
+  email?: string | null;
   role?: string;
   createdAt?: string;
   status?: string;
@@ -1801,7 +1816,7 @@ function OrdersPage() {
                 <div>
                   <p className="text-sm font-semibold text-[#041E42]">Customer</p>
                   <p className="mt-1 text-sm text-[#4B5563]">{selectedOrder.user?.name || "Guest"}</p>
-                  <p className="text-sm text-[#4B5563]">{selectedOrder.user?.email}</p>
+                  <p className="text-sm text-[#4B5563]">{selectedOrder.user?.email ?? "Phone-only account"}</p>
                 </div>
                 <div>
                   <p className="text-sm font-semibold text-[#041E42]">Ordered on</p>
@@ -1948,7 +1963,7 @@ function CategoriesPage() {
 
   const filteredCategories = useMemo(() => {
     const normalized = search.trim().toLowerCase();
-    return [...categories]
+    const filtered = [...categories]
       .filter((category) => {
         const parentName = category.parent?.name || categories.find((item) => item.id === category.parentId)?.name;
         const matchesSearch = !normalized || [category.name, category.description, category.slug, parentName].some((value) => (value || "").toLowerCase().includes(normalized));
@@ -1976,7 +1991,7 @@ function CategoriesPage() {
       ordered.push(root, ...children.filter((child) => child.parentId === root.id));
     }
     const includedIds = new Set(ordered.map((category) => category.id));
-    return [...ordered, ...children.filter((category) => !includedIds.has(category.id))];
+    return [...ordered, ...children.filter((child) => !includedIds.has(child.id))];
   }, [categories, search, sortBy, statusFilter, visibilityFilter, productFilter]);
 
   const rootCategories = categories.filter((category) => category.parentId == null);
@@ -2106,13 +2121,9 @@ function CategoriesPage() {
       visibility: draft.visibility as CategoryRecord["visibility"],
       featured: draft.featured,
       sortOrder: Number(draft.sortOrder || 1),
-      productCount: selectedCategory?.productCount ?? Math.max(6, Math.round(Math.random() * 20 + 6)),
-      revenueShare: selectedCategory?.revenueShare ?? 12,
       seoTitle: draft.seoTitle.trim() || `${draft.name.trim()} — House of Valerion`,
       seoDescription: draft.seoDescription.trim() || `Luxury category for ${draft.name.trim()} crafted for premium discovery.`,
       keywords: draft.keywords.split(",").map((item) => item.trim()).filter(Boolean),
-      createdAt: selectedCategory?.createdAt || new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
     };
 
     setSaving(true);
@@ -2679,7 +2690,7 @@ function CategoriesPage() {
                         visibility: draft.visibility as CategoryRecord["visibility"],
                         featured: draft.featured,
                         color: draft.color,
-                        parentCategory: draft.parentCategory,
+                        parentCategory: rootCategories.find((category) => category.id === draft.parentId)?.name || "",
                         sortOrder: draft.sortOrder,
                         seoTitle: draft.seoTitle || "",
                         seoDescription: draft.seoDescription || "",
@@ -2845,7 +2856,7 @@ function UsersPage() {
                 {filtered.map((user) => (
                   <tr key={user.id} className="border-b border-[#F3F4F6] hover:bg-[#FAFAFA]">
                     <td className="py-3 pr-4 font-medium text-[#111111]">{user.name || `User ${user.id}`}</td>
-                    <td className="py-3 pr-4 text-[#4B5563]">{user.email}</td>
+                    <td className="py-3 pr-4 text-[#4B5563]">{user.email ?? "Phone-only account"}</td>
                     <td className="py-3 pr-4 text-[#4B5563]">{user.orders ?? 0} / {withCurrency(user.totalSpend ?? 0)}</td>
                     <td className="py-3 pr-4 text-[#4B5563]">{user.role || "CUSTOMER"}</td>
                     <td className="py-3 pr-4 text-[#4B5563]">{formatDate(user.createdAt)}</td>
@@ -2901,7 +2912,7 @@ function UsersPage() {
           <div className="mt-5 grid gap-4 md:grid-cols-3">
             <div>
               <p className="text-sm font-semibold text-[#041E42]">Email</p>
-              <p className="mt-1 text-sm text-[#4B5563]">{selected.email}</p>
+              <p className="mt-1 text-sm text-[#4B5563]">{selected.email ?? "Phone-only account"}</p>
             </div>
             <div>
               <p className="text-sm font-semibold text-[#041E42]">Role</p>
@@ -3620,6 +3631,13 @@ function OrderDetailsPage() {
           </div>
         </div>
       </section>
+      {!isParentContext && order.shipment?.id && (
+        <ShipmentManagementPanel
+          shipmentId={order.shipment.id}
+          orderId={order.id}
+          initialPackage={order.shipment}
+        />
+      )}
     </div>
   );
 }
