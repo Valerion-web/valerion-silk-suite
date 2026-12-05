@@ -192,6 +192,36 @@ test('Admin product creation and update reject invalid and negative original pri
   }
 })
 
+test('Admin product creation and update reject non-finite original prices', async () => {
+  for (const originalPrice of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    for (const handler of [createAdminProduct, updateAdminProduct]) {
+      seedProduct()
+      const { response, nextError } = await invoke(handler, {
+        body: handler === createAdminProduct ? createPayload(originalPrice) : { originalPrice },
+        params: handler === createAdminProduct ? {} : { id: '1' },
+      })
+      assert.equal(response.statusCode, 400)
+      assert.match(nextError?.message || '', /Original price must be a non-negative number/)
+    }
+  }
+})
+
+test('Selling price and original price update independently without changing the stored discount', async () => {
+  seedProduct(3000)
+
+  let result = await invoke(updateAdminProduct, { body: { price: 1800 }, params: { id: '1' } })
+  assert.equal(result.nextError, null)
+  assert.equal(storedProduct.price, 1800)
+  assert.equal(storedProduct.originalPrice, 3000)
+  assert.equal(storedProduct.discountPercent, 50)
+
+  result = await invoke(updateAdminProduct, { body: { originalPrice: 4000 }, params: { id: '1' } })
+  assert.equal(result.nextError, null)
+  assert.equal(storedProduct.price, 1800)
+  assert.equal(storedProduct.originalPrice, 4000)
+  assert.equal(storedProduct.discountPercent, 50)
+})
+
 test('Admin and public product responses return the stored original price', async () => {
   seedProduct(3000)
   const adminResult = await invoke(getAdminProducts)
