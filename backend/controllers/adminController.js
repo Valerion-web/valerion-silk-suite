@@ -337,6 +337,7 @@ const formatProduct = (product) => ({
   description: product.description || product.shortDescription || product.fullDescription || null,
   brand: product.brand || null,
   price: formatPrice(product.price),
+  originalPrice: product.originalPrice == null ? null : Number(product.originalPrice),
   discountPercent: Number(product.discountPercent || 0),
   tax: Number(product.tax || 0),
   countInStock: Number(product.countInStock || 0),
@@ -359,6 +360,16 @@ const formatProduct = (product) => ({
   createdAt: product.createdAt,
   updatedAt: product.updatedAt,
 })
+
+const parseOriginalPrice = (value, res) => {
+  if (value == null || (typeof value === 'string' && !value.trim())) return null
+  const parsedValue = typeof value === 'number' || typeof value === 'string' ? Number(value) : Number.NaN
+  if (!Number.isFinite(parsedValue) || parsedValue < 0) {
+    res.status(400)
+    throw new Error('Original price must be a non-negative number')
+  }
+  return parsedValue
+}
 
 const formatBrand = (brand) => ({
   id: brand.id,
@@ -502,6 +513,7 @@ export const createAdminProduct = async (req, res, next) => {
       fullDescription,
       description,
       price,
+      originalPrice,
       discountPercent,
       tax,
       countInStock,
@@ -529,6 +541,7 @@ export const createAdminProduct = async (req, res, next) => {
       throw new Error('Name and price are required')
     }
 
+    const parsedOriginalPrice = parseOriginalPrice(originalPrice, res)
     const data = {
       name,
       slug: slug || `${name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now()}`,
@@ -538,6 +551,7 @@ export const createAdminProduct = async (req, res, next) => {
       description: description || fullDescription || shortDescription,
       brand,
       price: Number(price),
+      originalPrice: parsedOriginalPrice,
       discountPercent: Number(discountPercent || 0),
       tax: Number(tax || 0),
       countInStock: Number(countInStock) || 0,
@@ -613,6 +627,7 @@ export const updateAdminProduct = async (req, res, next) => {
       fullDescription,
       description,
       price,
+      originalPrice,
       discountPercent,
       tax,
       countInStock,
@@ -644,6 +659,7 @@ export const updateAdminProduct = async (req, res, next) => {
       ...(description !== undefined ? { description } : {}),
       ...(brand !== undefined ? { brand } : {}),
       ...(price !== undefined ? { price: Number(price) } : {}),
+      ...(originalPrice !== undefined ? { originalPrice: parseOriginalPrice(originalPrice, res) } : {}),
       ...(discountPercent !== undefined ? { discountPercent: Number(discountPercent || 0) } : {}),
       ...(tax !== undefined ? { tax: Number(tax || 0) } : {}),
       ...(countInStock !== undefined ? { countInStock: Number(countInStock) || 0 } : {}),

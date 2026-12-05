@@ -155,6 +155,16 @@ export function ProductCard({ product, index = 0 }: { product: Product; index?: 
         </div>
         <div className="text-right shrink-0">
           <p className="font-serif text-lg">{formatRupees(product.price)}</p>
+          {product.originalPrice != null && (
+            <p className="text-xs text-muted-foreground line-through">
+              {formatRupees(product.originalPrice)}
+            </p>
+          )}
+          {product.discountPercent != null && product.discountPercent > 0 && (
+            <p className="mt-1 text-[10px] uppercase tracking-luxury text-gold">
+              {product.discountPercent}% off
+            </p>
+          )}
           {!product.backendProductId && (
             <p className="mt-1 text-[10px] text-muted-foreground">Catalog fallback price</p>
           )}

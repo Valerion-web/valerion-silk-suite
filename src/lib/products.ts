@@ -19,6 +19,8 @@ export type Product = {
   name: string;
   category: string;
   price: number;
+  originalPrice?: number | null;
+  discountPercent?: number | null;
   rating?: number;
   reviews?: number;
   image: string;
