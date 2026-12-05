@@ -168,6 +168,7 @@ model Product {
   brandRelation    Brand?           @relation(fields: [brandId], references: [id])
   brandId          Int?
   price            Float
+  originalPrice    Float?
   discountPercent  Float            @default(0)
   tax              Float            @default(0)
   countInStock     Int              @default(0)

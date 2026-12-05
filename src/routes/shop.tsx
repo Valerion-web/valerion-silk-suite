@@ -9,6 +9,8 @@ type ApiProduct = {
   description: string;
   brand: string;
   price: string | number;
+  originalPrice?: string | number | null;
+  discountPercent?: string | number | null;
   countInStock: number;
   images: string[];
 };
@@ -19,6 +21,8 @@ type ShopProduct = {
   description: string;
   brand: string;
   price: number;
+  originalPrice: number | null;
+  discountPercent: number | null;
   countInStock: number;
   image: string;
   images?: string[];
@@ -39,6 +43,8 @@ function mapApiProduct(product: ApiProduct): ShopProduct {
     description: product.description,
     brand: product.brand || "House of Valerion",
     price: typeof product.price === "string" ? Number(product.price) : product.price,
+    originalPrice: product.originalPrice == null ? null : Number(product.originalPrice),
+    discountPercent: product.discountPercent == null ? null : Number(product.discountPercent),
     countInStock: product.countInStock,
     image: Array.isArray(product.images) && product.images.length > 0 ? product.images[0] : getProductImage(product.images),
     images: product.images,
@@ -172,8 +178,20 @@ function ShopPage() {
                     <p className="mt-3 text-sm leading-relaxed text-muted-foreground line-clamp-3">
                       {product.description}
                     </p>
-                    <div className="mt-6 flex items-center justify-between gap-4 text-lg font-serif">
-                      <span>{formatRupees(product.price)}</span>
+                    <div className="mt-6 flex items-center justify-between gap-4">
+                      <div>
+                        <p className="text-lg font-serif">{formatRupees(product.price)}</p>
+                        {product.originalPrice != null && (
+                          <p className="text-sm text-muted-foreground line-through">
+                            {formatRupees(product.originalPrice)}
+                          </p>
+                        )}
+                        {product.discountPercent != null && product.discountPercent > 0 && (
+                          <p className="mt-1 text-[10px] uppercase tracking-luxury text-gold">
+                            {product.discountPercent}% off
+                          </p>
+                        )}
+                      </div>
                       <span className="text-[11px] uppercase tracking-[0.18em] text-muted-foreground">#{product.id}</span>
                     </div>
                   </div>

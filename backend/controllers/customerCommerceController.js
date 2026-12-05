@@ -30,6 +30,8 @@ const serializeProduct = (product) => {
     slug: product.slug,
     description: product.description || product.fullDescription || product.shortDescription || null,
     price: Number(product.price),
+    originalPrice: product.originalPrice == null ? null : Number(product.originalPrice),
+    discountPercent: product.discountPercent == null ? null : Number(product.discountPercent),
     brand: product.brandRelation || (product.brand ? { name: product.brand, slug: null } : null),
     category: product.category,
     images,

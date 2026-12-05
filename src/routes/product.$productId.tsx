@@ -32,6 +32,8 @@ interface ApiProduct {
   description: string;
   brand?: string;
   price: string | number;
+  originalPrice?: string | number | null;
+  discountPercent?: string | number | null;
   countInStock: number;
   images: string[];
   category?: { name: string } | string;
@@ -48,6 +50,8 @@ type EffectiveProduct = {
   name: string;
   category: string;
   price: number;
+  originalPrice?: number | null;
+  discountPercent?: number | null;
   image: string;
   altImage?: string;
   colors: string[];
@@ -127,6 +131,9 @@ function ProductPage() {
               ? apiProduct.category
               : (apiProduct.category?.name ?? ""),
           price: typeof apiProduct.price === "string" ? Number(apiProduct.price) : apiProduct.price,
+          originalPrice: apiProduct.originalPrice == null ? null : Number(apiProduct.originalPrice),
+          discountPercent:
+            apiProduct.discountPercent == null ? null : Number(apiProduct.discountPercent),
           image: getProductImage(apiProduct.images),
           altImage:
             apiProduct.images && apiProduct.images.length > 1 ? apiProduct.images[1] : undefined,
@@ -198,6 +205,16 @@ function ProductPage() {
   const displayPrice = matchingApiProduct && Number.isFinite(Number(matchingApiProduct.price))
     ? Number(selectedApiVariant?.priceOverride ?? matchingApiProduct.price)
       : (effectiveProduct?.price ?? 0);
+  const displayOriginalPrice = matchingApiProduct
+    ? matchingApiProduct.originalPrice == null
+      ? null
+      : Number(matchingApiProduct.originalPrice)
+    : (effectiveProduct?.originalPrice ?? null);
+  const displayDiscountPercent = matchingApiProduct
+    ? matchingApiProduct.discountPercent == null
+      ? null
+      : Number(matchingApiProduct.discountPercent)
+    : (effectiveProduct?.discountPercent ?? null);
 
   useEffect(() => {
     if (!hasBackendVariantOptions || !apiProduct) return;
@@ -400,8 +417,18 @@ function ProductPage() {
               {effectiveProduct!.name}
             </h1>
 
-            <div className="mt-5 flex items-center gap-5">
+            <div className="mt-5 flex flex-wrap items-center gap-3">
               <p className="font-serif text-3xl">{formatRupees(displayPrice)}</p>
+              {displayOriginalPrice != null && (
+                <p className="text-lg text-muted-foreground line-through">
+                  {formatRupees(displayOriginalPrice)}
+                </p>
+              )}
+              {displayDiscountPercent != null && displayDiscountPercent > 0 && (
+                <span className="bg-gold/15 px-2 py-1 text-[10px] uppercase tracking-luxury text-gold">
+                  {displayDiscountPercent}% off
+                </span>
+              )}
               <div className="flex items-center gap-1 text-gold">
                 {Array.from({ length: 5 }).map((_, k) => (
                   <Star key={k} className="h-3 w-3 fill-current" />

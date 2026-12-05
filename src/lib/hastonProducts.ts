@@ -23,6 +23,8 @@ export type HASTONProduct = {
   slug: string;
   description: string;
   price: number;
+  originalPrice: number | null;
+  discountPercent: number | null;
   countInStock: number;
   availability?: string;
   images: string[];
@@ -54,6 +56,8 @@ export function mapHASTONProduct(product: any): HASTONProduct {
     slug: product.slug,
     description: product.description || product.fullDescription || product.shortDescription || "",
     price: Number(product.price || 0),
+    originalPrice: product.originalPrice == null ? null : Number(product.originalPrice),
+    discountPercent: product.discountPercent == null ? null : Number(product.discountPercent),
     countInStock: Number(product.countInStock || 0),
     availability: product.availability,
     images,
@@ -100,6 +104,8 @@ export function mapStorefrontProducts(
       name: product.name,
       category: product.category?.name || fallback.category,
       price: product.price,
+      originalPrice: product.originalPrice,
+      discountPercent: product.discountPercent,
       image: product.image || fallback.image,
       altImage: product.altImage || fallback.altImage,
       colors: product.colors.length ? product.colors : fallback.colors,
