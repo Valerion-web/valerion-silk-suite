@@ -3104,7 +3104,7 @@ export function ProductFormPage() {
         shortDescription: form.shortDescription.trim(),
         description: form.description.trim(),
         price: Number(form.price) || 0,
-        originalPrice: Number(form.originalPrice) || 0,
+        originalPrice: form.originalPrice.trim() ? Number(form.originalPrice) : null,
         discountPercent: Number(form.discountPercent) || 0,
         taxPercent: Number(form.taxPercent) || 0,
         countInStock: Number(form.countInStock) || 0,
