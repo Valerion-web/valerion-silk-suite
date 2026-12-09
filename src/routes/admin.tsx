@@ -158,13 +158,40 @@ type UserRecord = {
 type CouponRecord = {
   id: number;
   code?: string;
-  discountType?: string;
-  discount?: number | string;
-  value?: number;
-  expiresAt?: string;
+  discountType?: string | null;
+  value?: number | string | null;
+  maxDiscount?: number | string | null;
+  minOrderValue?: number | string | null;
+  maxOrderValue?: number | string | null;
   active?: boolean;
   usageLimit?: number | null;
   usageCount?: number;
+  userUsageLimit?: number | null;
+  startsAt?: string | null;
+  endsAt?: string | null;
+  allowFreeShipping?: boolean;
+  productIds?: number[] | null;
+  categoryIds?: number[] | null;
+  createdAt?: string;
+};
+
+type CouponDiscountType = "PERCENTAGE" | "FIXED";
+
+type CouponFormValues = {
+  code: string;
+  discountType: CouponDiscountType;
+  value: string;
+  maxDiscount: string;
+  minOrderValue: string;
+  maxOrderValue: string;
+  usageLimit: string;
+  userUsageLimit: string;
+  startsAt: string;
+  endsAt: string;
+  allowFreeShipping: boolean;
+  active: boolean;
+  productIds: number[];
+  categoryIds: number[];
 };
 
 type ReviewRecord = {
@@ -2929,30 +2956,223 @@ function UsersPage() {
   );
 }
 
+function emptyCouponForm(): CouponFormValues {
+  return {
+    code: "",
+    discountType: "PERCENTAGE",
+    value: "",
+    maxDiscount: "",
+    minOrderValue: "",
+    maxOrderValue: "",
+    usageLimit: "",
+    userUsageLimit: "",
+    startsAt: "",
+    endsAt: "",
+    allowFreeShipping: false,
+    active: true,
+    productIds: [],
+    categoryIds: [],
+  };
+}
+
+function toLocalDateTime(value?: string | null) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+}
+
+function couponFormFromRecord(coupon?: CouponRecord | null): CouponFormValues {
+  const discountType = coupon?.discountType?.toUpperCase();
+  return {
+    code: coupon?.code ?? "",
+    discountType: discountType === "FIXED" ? "FIXED" : "PERCENTAGE",
+    value: coupon?.value == null ? "" : String(coupon.value),
+    maxDiscount: coupon?.maxDiscount == null ? "" : String(coupon.maxDiscount),
+    minOrderValue: coupon?.minOrderValue == null ? "" : String(coupon.minOrderValue),
+    maxOrderValue: coupon?.maxOrderValue == null ? "" : String(coupon.maxOrderValue),
+    usageLimit: coupon?.usageLimit == null ? "" : String(coupon.usageLimit),
+    userUsageLimit: coupon?.userUsageLimit == null ? "" : String(coupon.userUsageLimit),
+    startsAt: toLocalDateTime(coupon?.startsAt),
+    endsAt: toLocalDateTime(coupon?.endsAt),
+    allowFreeShipping: coupon?.allowFreeShipping ?? false,
+    active: coupon?.active ?? true,
+    productIds: Array.isArray(coupon?.productIds) ? [...coupon.productIds] : [],
+    categoryIds: Array.isArray(coupon?.categoryIds) ? [...coupon.categoryIds] : [],
+  };
+}
+
+function validateCouponForm(form: CouponFormValues) {
+  const errors: Partial<Record<keyof CouponFormValues, string>> = {};
+  const optionalNumbers: Array<{ field: "maxDiscount" | "minOrderValue" | "maxOrderValue" | "usageLimit" | "userUsageLimit"; label: string; integer: boolean }> = [
+    { field: "maxDiscount", label: "Maximum discount", integer: false },
+    { field: "minOrderValue", label: "Minimum order value", integer: false },
+    { field: "maxOrderValue", label: "Maximum order value", integer: false },
+    { field: "usageLimit", label: "Total usage limit", integer: true },
+    { field: "userUsageLimit", label: "Per-customer usage limit", integer: true },
+  ];
+
+  if (!form.code.trim()) errors.code = "Coupon code is required.";
+  if (form.discountType !== "PERCENTAGE" && form.discountType !== "FIXED") {
+    errors.discountType = "Select a valid discount type.";
+  }
+
+  const value = Number(form.value);
+  if (!form.value.trim() || !Number.isFinite(value) || value <= 0) {
+    errors.value = "Enter a discount value greater than zero.";
+  } else if (form.discountType === "PERCENTAGE" && value > 100) {
+    errors.value = "Percentage discounts cannot exceed 100%.";
+  }
+
+  for (const { field, label, integer } of optionalNumbers) {
+    const rawValue = form[field];
+    if (!rawValue.trim()) continue;
+    const numericValue = Number(rawValue);
+    if (!Number.isFinite(numericValue) || numericValue < 0 || (integer && !Number.isInteger(numericValue))) {
+      errors[field] = integer
+        ? `${label} must be a non-negative whole number.`
+        : `${label} must be zero or greater.`;
+    }
+  }
+
+  if (
+    form.minOrderValue.trim() &&
+    form.maxOrderValue.trim() &&
+    Number(form.maxOrderValue) <= Number(form.minOrderValue)
+  ) {
+    errors.maxOrderValue = "Maximum order value must be greater than the minimum.";
+  }
+
+  const startTime = form.startsAt ? new Date(form.startsAt).getTime() : null;
+  const endTime = form.endsAt ? new Date(form.endsAt).getTime() : null;
+  if (startTime !== null && !Number.isFinite(startTime)) errors.startsAt = "Enter a valid start date and time.";
+  if (endTime !== null && !Number.isFinite(endTime)) errors.endsAt = "Enter a valid end date and time.";
+  if (startTime !== null && endTime !== null && Number.isFinite(startTime) && Number.isFinite(endTime) && endTime <= startTime) {
+    errors.endsAt = "End date and time must be later than the start.";
+  }
+
+  return errors;
+}
+
+function couponPayloadFromForm(form: CouponFormValues, coupon: CouponRecord | null) {
+  const initialForm = couponFormFromRecord(coupon);
+  const optionalNumber = (value: string) => value.trim() ? Number(value) : null;
+  const dateValue = (value: string, initialValue: string, originalValue?: string | null) => {
+    if (coupon && value === initialValue) return originalValue ?? null;
+    return value ? new Date(value).toISOString() : null;
+  };
+  const originalType = coupon?.discountType?.toUpperCase();
+
+  return {
+    code: form.code.trim().toUpperCase(),
+    discountType: form.discountType,
+    value: Number(form.value),
+    maxDiscount: form.discountType === "PERCENTAGE"
+      ? optionalNumber(form.maxDiscount)
+      : originalType === "FIXED" ? optionalNumber(form.maxDiscount) : null,
+    minOrderValue: optionalNumber(form.minOrderValue),
+    maxOrderValue: optionalNumber(form.maxOrderValue),
+    usageLimit: optionalNumber(form.usageLimit),
+    userUsageLimit: optionalNumber(form.userUsageLimit),
+    startsAt: dateValue(form.startsAt, initialForm.startsAt, coupon?.startsAt),
+    endsAt: dateValue(form.endsAt, initialForm.endsAt, coupon?.endsAt),
+    allowFreeShipping: form.allowFreeShipping,
+    productIds: [...form.productIds],
+    categoryIds: [...form.categoryIds],
+    active: form.active,
+  };
+}
+
+function formatCouponDateTime(value?: string | null, emptyLabel = "—") {
+  if (!value) return emptyLabel;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "Invalid date";
+  return date.toLocaleString("en-IN", {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+function couponRestrictionLabel(coupon: CouponRecord, products: ProductRecord[], categories: CategoryRecord[]) {
+  const productIds = Array.isArray(coupon.productIds) ? coupon.productIds : [];
+  const categoryIds = Array.isArray(coupon.categoryIds) ? coupon.categoryIds : [];
+  if (productIds.length === 0 && categoryIds.length === 0) return "All products and categories";
+
+  const productLabel = productIds.length
+    ? `Products: ${productIds.map((id) => products.find((product) => product.id === id)?.name ?? `#${id}`).join(", ")}`
+    : "";
+  const categoryLabel = categoryIds.length
+    ? `Categories: ${categoryIds.map((id) => categories.find((category) => category.id === id)?.name ?? `#${id}`).join(", ")}`
+    : "";
+  return [productLabel, categoryLabel].filter(Boolean).join(" · ");
+}
+
 function CouponsPage() {
   const { isParentContext } = useAdminContext();
   const [coupons, setCoupons] = useState<CouponRecord[]>([]);
+  const [products, setProducts] = useState<ProductRecord[]>([]);
+  const [categories, setCategories] = useState<CategoryRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadingOptions, setLoadingOptions] = useState(true);
   const [error, setError] = useState("");
+  const [optionError, setOptionError] = useState("");
   const [query, setQuery] = useState("");
   const [activeFilter, setActiveFilter] = useState("all");
   const [selectedCoupon, setSelectedCoupon] = useState<CouponRecord | null>(null);
-  const [form, setForm] = useState({ code: "", discount: "", expiresAt: "", active: true, usageLimit: "" });
+  const [form, setForm] = useState<CouponFormValues>(emptyCouponForm);
+  const [formErrors, setFormErrors] = useState<Partial<Record<keyof CouponFormValues, string>>>({});
   const [saving, setSaving] = useState(false);
 
+  const refreshCoupons = async () => {
+    const data = await fetchAdmin("/coupons");
+    if (!Array.isArray(data)) throw new Error("The coupon list response was invalid.");
+    setCoupons(data);
+  };
+
   useEffect(() => {
-    const load = async () => {
+    let cancelled = false;
+    const loadCoupons = async () => {
       try {
         setLoading(true);
         const data = await fetchAdmin("/coupons");
-        setCoupons(data || []);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Unable to load coupons");
+        if (!Array.isArray(data)) throw new Error("The coupon list response was invalid.");
+        if (!cancelled) setCoupons(data);
+      } catch (loadError) {
+        if (!cancelled) setError(loadError instanceof Error ? loadError.message : "Unable to load coupons");
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
-    load();
+    const loadOptions = async () => {
+      const [productResult, categoryResult] = await Promise.allSettled([
+        fetchAdmin("/products"),
+        fetchAdmin("/categories"),
+      ]);
+      if (cancelled) return;
+
+      const optionErrors: string[] = [];
+      if (productResult.status === "fulfilled" && Array.isArray(productResult.value)) {
+        setProducts(productResult.value);
+      } else {
+        optionErrors.push("Product options could not be loaded.");
+      }
+      if (categoryResult.status === "fulfilled" && Array.isArray(categoryResult.value)) {
+        setCategories(categoryResult.value);
+      } else {
+        optionErrors.push("Category options could not be loaded.");
+      }
+      setOptionError(optionErrors.join(" "));
+      setLoadingOptions(false);
+    };
+
+    void loadCoupons();
+    void loadOptions();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const filtered = useMemo(() => {
@@ -2961,7 +3181,7 @@ function CouponsPage() {
       const matchesSearch =
         normalized.length === 0 ||
         coupon.code?.toLowerCase().includes(normalized) ||
-        String(coupon.discount).includes(normalized);
+        String(coupon.value ?? "").includes(normalized);
       const matchesStatus =
         activeFilter === "all" ||
         (activeFilter === "active" && coupon.active) ||
@@ -2970,67 +3190,77 @@ function CouponsPage() {
     });
   }, [coupons, query, activeFilter]);
 
+  const updateField = <K extends keyof CouponFormValues>(field: K, value: CouponFormValues[K]) => {
+    setForm((current) => ({ ...current, [field]: value }));
+    setFormErrors((current) => ({ ...current, [field]: undefined }));
+  };
+
   const handleSelect = (coupon: CouponRecord) => {
     setSelectedCoupon(coupon);
-    setForm({
-      code: coupon.code || "",
-      discount: String(coupon.value ?? coupon.discount ?? ""),
-      expiresAt: coupon.expiresAt || "",
-      active: Boolean(coupon.active),
-      usageLimit: coupon.usageLimit == null ? "" : String(coupon.usageLimit),
-    });
+    setForm(couponFormFromRecord(coupon));
+    setFormErrors({});
   };
 
   const resetForm = () => {
     setSelectedCoupon(null);
-    setForm({ code: "", discount: "", expiresAt: "", active: true, usageLimit: "" });
+    setForm(emptyCouponForm());
+    setFormErrors({});
   };
 
   const handleSubmit = async (event: FormEvent) => {
-    if (isParentContext) return;
     event.preventDefault();
+    if (isParentContext || saving) return;
+
+    const normalizedForm = { ...form, code: form.code.trim().toUpperCase() };
+    const validationErrors = validateCouponForm(normalizedForm);
+    setForm(normalizedForm);
+    setFormErrors(validationErrors);
+    if (Object.keys(validationErrors).length > 0) {
+      toast.error("Review the highlighted coupon fields before saving.", { className: "luxury-toast" });
+      return;
+    }
+
     setSaving(true);
     try {
-      const payload = {
-        code: form.code,
-        discountType: "PERCENTAGE",
-        value: Number(form.discount),
-        usageLimit: (form as any).usageLimit,
-        active: form.active,
-        expiresAt: form.expiresAt,
-      };
-      if (selectedCoupon) {
-        const updated = await fetchAdmin(`/coupons/${selectedCoupon.id}`, { method: "PUT", body: JSON.stringify(payload) });
-        setCoupons((current) => current.map((item) => (item.id === updated.id ? updated : item)));
-        toast.success("Coupon updated", { className: "luxury-toast" });
-      } else {
-        const created = await fetchAdmin("/coupons", { method: "POST", body: JSON.stringify(payload) });
-        setCoupons((current) => [created, ...current]);
-        toast.success("Coupon created", { className: "luxury-toast" });
-      }
+      const payload = couponPayloadFromForm(normalizedForm, selectedCoupon);
+      await fetchAdmin(selectedCoupon ? `/coupons/${selectedCoupon.id}` : "/coupons", {
+        method: selectedCoupon ? "PUT" : "POST",
+        body: JSON.stringify(payload),
+      });
+      toast.success(selectedCoupon ? "Coupon updated" : "Coupon created", { className: "luxury-toast" });
       resetForm();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Unable to save coupon", { className: "luxury-toast" });
+      try {
+        await refreshCoupons();
+      } catch (refreshError) {
+        const message = refreshError instanceof Error ? refreshError.message : "Unable to refresh coupons";
+        toast.error(`Coupon was saved, but the list could not be refreshed: ${message}`, { className: "luxury-toast" });
+      }
+    } catch (saveError) {
+      toast.error(saveError instanceof Error ? saveError.message : "Unable to save coupon", { className: "luxury-toast" });
     } finally {
       setSaving(false);
     }
   };
 
   const handleDelete = async (couponId: number) => {
-    if (isParentContext) return;
-    if (!window.confirm("Delete this coupon?")) return;
+    if (isParentContext || !window.confirm("Delete this coupon?")) return;
     try {
       await fetchAdmin(`/coupons/${couponId}`, { method: "DELETE" });
       setCoupons((current) => current.filter((item) => item.id !== couponId));
       if (selectedCoupon?.id === couponId) resetForm();
       toast.success("Coupon deleted", { className: "luxury-toast" });
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Unable to delete coupon", { className: "luxury-toast" });
+    } catch (deleteError) {
+      toast.error(deleteError instanceof Error ? deleteError.message : "Unable to delete coupon", { className: "luxury-toast" });
     }
   };
 
   if (loading) return <LoadingShell />;
   if (error) return <ErrorState message={error} />;
+
+  const inputClassName =
+    "w-full rounded-2xl border border-slate-200 bg-[#F8FAFC] px-4 py-3 text-sm text-[#111111] outline-none transition focus:border-[#D4AF37] focus:ring-2 focus:ring-[#D4AF37]/20";
+  const fieldError = (field: keyof CouponFormValues) =>
+    formErrors[field] ? <span className="mt-1 block text-xs text-rose-600">{formErrors[field]}</span> : null;
 
   return (
     <div className="space-y-6">
@@ -3041,23 +3271,19 @@ function CouponsPage() {
             <h2 className="mt-2 text-xl font-semibold text-[#041E42]">Coupons</h2>
             {isParentContext && <p className="mt-2 text-xs font-semibold uppercase tracking-[0.22em] text-[#A16207]">Parent context • Read only</p>}
           </div>
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid gap-3 sm:grid-cols-2">
             <label className="block">
               <span className="sr-only">Search coupons</span>
               <input
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="Search by code or discount"
-                className="w-full rounded-2xl border border-slate-200 bg-[#F8FAFC] px-4 py-3 text-sm text-[#111111] outline-none transition focus:border-[#D4AF37] focus:ring-2 focus:ring-[#D4AF37]/20"
+                placeholder="Search by code or value"
+                className={inputClassName}
               />
             </label>
             <label className="block">
               <span className="sr-only">Status</span>
-              <select
-                value={activeFilter}
-                onChange={(event) => setActiveFilter(event.target.value)}
-                className="w-full rounded-2xl border border-slate-200 bg-[#F8FAFC] px-4 py-3 text-sm text-[#111111] outline-none transition focus:border-[#D4AF37] focus:ring-2 focus:ring-[#D4AF37]/20"
-              >
+              <select value={activeFilter} onChange={(event) => setActiveFilter(event.target.value)} className={inputClassName}>
                 <option value="all">All coupons</option>
                 <option value="active">Active</option>
                 <option value="inactive">Inactive</option>
@@ -3076,125 +3302,339 @@ function CouponsPage() {
               <thead>
                 <tr className="border-b border-[#E5E7EB] text-left text-[#6B7280]">
                   <th className="py-3 pr-4">Code</th>
-                          <th className="py-3 pr-4">Discount</th>
-                  <th className="py-3 pr-4">Expires</th>
+                  <th className="py-3 pr-4">Type</th>
+                  <th className="py-3 pr-4">Discount</th>
+                  <th className="py-3 pr-4">Order value</th>
+                  <th className="py-3 pr-4">Usage</th>
+                  <th className="py-3 pr-4">Restrictions</th>
+                  <th className="py-3 pr-4">Validity</th>
+                  <th className="py-3 pr-4">Options</th>
                   <th className="py-3 pr-4">Status</th>
-                  <th className="py-3">Actions</th>
+                  {!isParentContext && <th className="py-3">Actions</th>}
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((coupon) => (
-                  <tr key={coupon.id} className="border-b border-[#F3F4F6] hover:bg-[#FAFAFA]">
-                    <td className="py-3 pr-4 font-medium text-[#111111]">{coupon.code}</td>
-                            <td className="py-3 pr-4 text-[#4B5563]">{coupon.discountType === 'PERCENTAGE' ? `${coupon.value}%` : coupon.value}</td>
-                            <td className="py-3 pr-4 text-[#4B5563]">{coupon.expiresAt || "No expiry"}</td>
-                    <td className="py-3 pr-4">
-                      <span className={`inline-flex rounded-full px-2.5 py-1 text-xs font-semibold ${coupon.active ? "bg-emerald-100 text-emerald-700" : "bg-slate-100 text-slate-700"}`}>
-                        {coupon.active ? "Active" : "Inactive"}
-                      </span>
-                    </td>
-                    {!isParentContext && <td className="py-3">
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="button"
-                          onClick={() => handleSelect(coupon)}
-                          className="rounded-full border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-[#041E42] hover:border-[#D4AF37] hover:bg-[#FFF8E8]"
-                        >
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDelete(coupon.id)}
-                          className="rounded-full border border-rose-200 bg-white px-3 py-1 text-xs font-medium text-rose-600 hover:bg-rose-50"
-                        >
-                          Delete
-                        </button>
-                      </div>
-                    </td>}
-                  </tr>
-                ))}
+                {filtered.map((coupon) => {
+                  const percentage = coupon.discountType?.toUpperCase() === "PERCENTAGE";
+                  const productIds = Array.isArray(coupon.productIds) ? coupon.productIds : [];
+                  const categoryIds = Array.isArray(coupon.categoryIds) ? coupon.categoryIds : [];
+                  return (
+                    <tr key={coupon.id} className="border-b border-[#F3F4F6] align-top hover:bg-[#FAFAFA]">
+                      <td className="py-3 pr-4 font-medium text-[#111111]">{coupon.code}</td>
+                      <td className="py-3 pr-4 text-[#4B5563]">{percentage ? "Percentage" : "Fixed amount"}</td>
+                      <td className="py-3 pr-4 text-[#4B5563]">
+                        {coupon.value == null ? "—" : percentage ? `${coupon.value}%` : formatCurrency(coupon.value)}
+                      </td>
+                      <td className="py-3 pr-4 text-[#4B5563]">
+                        <div>Min: {coupon.minOrderValue == null ? "—" : formatCurrency(coupon.minOrderValue)}</div>
+                        <div>Max: {coupon.maxOrderValue == null ? "—" : formatCurrency(coupon.maxOrderValue)}</div>
+                      </td>
+                      <td className="py-3 pr-4 text-[#4B5563]">
+                        <div>{coupon.usageCount ?? 0} / {coupon.usageLimit == null ? "Unlimited" : coupon.usageLimit}</div>
+                        <div className="text-xs">Per customer: {coupon.userUsageLimit == null ? "Unlimited" : coupon.userUsageLimit}</div>
+                      </td>
+                      <td className="max-w-xs py-3 pr-4 text-[#4B5563]">{couponRestrictionLabel(coupon, products, categories)}</td>
+                      <td className="min-w-52 py-3 pr-4 text-[#4B5563]">
+                        <div>Start: {formatCouponDateTime(coupon.startsAt, "No start")}</div>
+                        <div>End: {formatCouponDateTime(coupon.endsAt, "No expiry")}</div>
+                      </td>
+                      <td className="py-3 pr-4 text-[#4B5563]">
+                        <div>{coupon.allowFreeShipping ? "Free shipping" : "Standard shipping"}</div>
+                        <div className="text-xs">{productIds.length} product · {categoryIds.length} category restrictions</div>
+                      </td>
+                      <td className="py-3 pr-4">
+                        <span className={`inline-flex rounded-full px-2.5 py-1 text-xs font-semibold ${coupon.active ? "bg-emerald-100 text-emerald-700" : "bg-slate-100 text-slate-700"}`}>
+                          {coupon.active ? "Active" : "Inactive"}
+                        </span>
+                      </td>
+                      {!isParentContext && (
+                        <td className="py-3">
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleSelect(coupon)}
+                              className="rounded-full border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-[#041E42] hover:border-[#D4AF37] hover:bg-[#FFF8E8]"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDelete(coupon.id)}
+                              className="rounded-full border border-rose-200 bg-white px-3 py-1 text-xs font-medium text-rose-600 hover:bg-rose-50"
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         </section>
       )}
 
-      {!isParentContext && <section className="rounded-[24px] border border-slate-200 bg-white p-6 shadow-[0_20px_60px_-32px_rgba(4,30,66,0.28)]">
-        <div className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <p className="text-[11px] uppercase tracking-[0.3em] text-[#D4AF37]">Coupon editor</p>
-            <h2 className="mt-2 text-xl font-semibold text-[#041E42]">{selectedCoupon ? "Update coupon" : "Create new coupon"}</h2>
+      {!isParentContext && (
+        <section className="rounded-[24px] border border-slate-200 bg-white p-6 shadow-[0_20px_60px_-32px_rgba(4,30,66,0.28)]">
+          <div className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <p className="text-[11px] uppercase tracking-[0.3em] text-[#D4AF37]">Coupon editor</p>
+              <h2 className="mt-2 text-xl font-semibold text-[#041E42]">{selectedCoupon ? "Update coupon" : "Create new coupon"}</h2>
+            </div>
+            {selectedCoupon && (
+              <button
+                type="button"
+                onClick={resetForm}
+                className="rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-[#041E42] hover:border-[#D4AF37] hover:bg-[#FFF8E8]"
+              >
+                New coupon
+              </button>
+            )}
           </div>
-          {selectedCoupon ? (
-            <button
-              type="button"
-              onClick={resetForm}
-              className="rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-[#041E42] hover:border-[#D4AF37] hover:bg-[#FFF8E8]"
-            >
-              New coupon
-            </button>
-          ) : null}
-        </div>
-        <form className="grid gap-4 md:grid-cols-2" onSubmit={handleSubmit}>
-          <label className="text-sm text-slate-600">
-            <span className="mb-2 block font-semibold text-[#041E42]">Code</span>
-            <input
-              value={form.code}
-              onChange={(event) => setForm((current) => ({ ...current, code: event.target.value }))}
-              required
-              className="w-full rounded-2xl border border-slate-200 bg-[#F8FAFC] px-4 py-3 text-sm text-[#111111] outline-none transition focus:border-[#D4AF37] focus:ring-2 focus:ring-[#D4AF37]/20"
-            />
-          </label>
-          <label className="text-sm text-slate-600">
-            <span className="mb-2 block font-semibold text-[#041E42]">Discount</span>
-            <input
-              type="number"
-              value={form.discount}
-              onChange={(event) => setForm((current) => ({ ...current, discount: event.target.value }))}
-              required
-              className="w-full rounded-2xl border border-slate-200 bg-[#F8FAFC] px-4 py-3 text-sm text-[#111111] outline-none transition focus:border-[#D4AF37] focus:ring-2 focus:ring-[#D4AF37]/20"
-            />
-          </label>
-          <label className="text-sm text-slate-600">
-            <span className="mb-2 block font-semibold text-[#041E42]">Expiry date</span>
-            <input
-              type="date"
-              value={form.expiresAt}
-              onChange={(event) => setForm((current) => ({ ...current, expiresAt: event.target.value }))}
-              className="w-full rounded-2xl border border-slate-200 bg-[#F8FAFC] px-4 py-3 text-sm text-[#111111] outline-none transition focus:border-[#D4AF37] focus:ring-2 focus:ring-[#D4AF37]/20"
-            />
-          </label>
-          <label className="text-sm text-slate-600">
-            <span className="mb-2 block font-semibold text-[#041E42]">Usage limit</span>
-            <input
-              type="number"
-              min={0}
-              value={(form as any).usageLimit}
-              onChange={(event) => setForm((current) => ({ ...current, usageLimit: event.target.value }))}
-              className="w-full rounded-2xl border border-slate-200 bg-[#F8FAFC] px-4 py-3 text-sm text-[#111111] outline-none transition focus:border-[#D4AF37] focus:ring-2 focus:ring-[#D4AF37]/20"
-            />
-          </label>
-          <label className="flex items-center gap-3 text-sm text-slate-600 md:col-span-2">
-            <input
-              type="checkbox"
-              checked={form.active}
-              onChange={(event) => setForm((current) => ({ ...current, active: event.target.checked }))}
-              className="h-4 w-4 rounded border-slate-300 text-[#041E42] focus:ring-[#D4AF37]"
-            />
-            <span className="font-semibold text-[#041E42]">Active</span>
-          </label>
-          <div className="md:col-span-2 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <button
-              type="submit"
-              disabled={saving}
-              className="inline-flex items-center justify-center rounded-full bg-[#041E42] px-5 py-2.5 text-sm font-medium text-white transition hover:bg-[#072e63] disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {saving ? "Saving�" : selectedCoupon ? "Update coupon" : "Create coupon"}
-            </button>
-            <p className="text-sm text-[#4B5563]">Coupons can be managed here and applied via the storefront checkout logic.</p>
-          </div>
-        </form>
-      </section>}
+          <form className="space-y-6" onSubmit={handleSubmit}>
+            <section className="space-y-4">
+              <h3 className="font-semibold text-[#041E42]">Basic information</h3>
+              <div className="grid gap-4 md:grid-cols-2">
+                <label className="text-sm text-slate-600">
+                  <span className="mb-2 block font-semibold text-[#041E42]">Coupon code</span>
+                  <input
+                    value={form.code}
+                    onChange={(event) => updateField("code", event.target.value)}
+                    onBlur={() => updateField("code", form.code.trim().toUpperCase())}
+                    required
+                    autoComplete="off"
+                    className={inputClassName}
+                  />
+                  {fieldError("code")}
+                </label>
+                <label className="text-sm text-slate-600">
+                  <span className="mb-2 block font-semibold text-[#041E42]">Discount type</span>
+                  <select
+                    value={form.discountType}
+                    onChange={(event) => updateField("discountType", event.target.value as CouponDiscountType)}
+                    className={inputClassName}
+                  >
+                    <option value="PERCENTAGE">Percentage</option>
+                    <option value="FIXED">Fixed amount</option>
+                  </select>
+                  {fieldError("discountType")}
+                </label>
+                <label className="text-sm text-slate-600">
+                  <span className="mb-2 block font-semibold text-[#041E42]">Discount value</span>
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    value={form.value}
+                    onChange={(event) => updateField("value", event.target.value)}
+                    required
+                    className={inputClassName}
+                  />
+                  {fieldError("value")}
+                </label>
+                <label className="text-sm text-slate-600">
+                  <span className="mb-2 block font-semibold text-[#041E42]">Maximum discount</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={form.maxDiscount}
+                    onChange={(event) => updateField("maxDiscount", event.target.value)}
+                    disabled={form.discountType !== "PERCENTAGE"}
+                    placeholder="No cap"
+                    className={`${inputClassName} disabled:cursor-not-allowed disabled:bg-slate-100`}
+                  />
+                  {fieldError("maxDiscount")}
+                </label>
+              </div>
+            </section>
+
+            <section className="space-y-4 border-t border-slate-200 pt-5">
+              <h3 className="font-semibold text-[#041E42]">Discount conditions</h3>
+              <div className="grid gap-4 md:grid-cols-2">
+                <label className="text-sm text-slate-600">
+                  <span className="mb-2 block font-semibold text-[#041E42]">Minimum order value</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={form.minOrderValue}
+                    onChange={(event) => updateField("minOrderValue", event.target.value)}
+                    placeholder="No minimum"
+                    className={inputClassName}
+                  />
+                  {fieldError("minOrderValue")}
+                </label>
+                <label className="text-sm text-slate-600">
+                  <span className="mb-2 block font-semibold text-[#041E42]">Maximum order value</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={form.maxOrderValue}
+                    onChange={(event) => updateField("maxOrderValue", event.target.value)}
+                    placeholder="No maximum"
+                    className={inputClassName}
+                  />
+                  {fieldError("maxOrderValue")}
+                </label>
+              </div>
+            </section>
+
+            <section className="space-y-4 border-t border-slate-200 pt-5">
+              <h3 className="font-semibold text-[#041E42]">Usage restrictions</h3>
+              <div className="grid gap-4 md:grid-cols-2">
+                <label className="text-sm text-slate-600">
+                  <span className="mb-2 block font-semibold text-[#041E42]">Total usage limit</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={form.usageLimit}
+                    onChange={(event) => updateField("usageLimit", event.target.value)}
+                    placeholder="Unlimited"
+                    className={inputClassName}
+                  />
+                  {fieldError("usageLimit")}
+                </label>
+                <label className="text-sm text-slate-600">
+                  <span className="mb-2 block font-semibold text-[#041E42]">Per-customer usage limit</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={form.userUsageLimit}
+                    onChange={(event) => updateField("userUsageLimit", event.target.value)}
+                    placeholder="Unlimited"
+                    className={inputClassName}
+                  />
+                  {fieldError("userUsageLimit")}
+                </label>
+              </div>
+            </section>
+
+            <section className="space-y-4 border-t border-slate-200 pt-5">
+              <h3 className="font-semibold text-[#041E42]">Validity</h3>
+              <div className="grid gap-4 md:grid-cols-2">
+                <label className="text-sm text-slate-600">
+                  <span className="mb-2 block font-semibold text-[#041E42]">Start date and time</span>
+                  <input
+                    type="datetime-local"
+                    value={form.startsAt}
+                    onChange={(event) => updateField("startsAt", event.target.value)}
+                    className={inputClassName}
+                  />
+                  {fieldError("startsAt")}
+                </label>
+                <label className="text-sm text-slate-600">
+                  <span className="mb-2 block font-semibold text-[#041E42]">End date and time</span>
+                  <input
+                    type="datetime-local"
+                    value={form.endsAt}
+                    onChange={(event) => updateField("endsAt", event.target.value)}
+                    className={inputClassName}
+                  />
+                  {fieldError("endsAt")}
+                </label>
+              </div>
+            </section>
+
+            <section className="space-y-4 border-t border-slate-200 pt-5">
+              <h3 className="font-semibold text-[#041E42]">Additional options</h3>
+              {loadingOptions ? (
+                <p className="text-sm text-slate-500">Loading product and category options…</p>
+              ) : optionError ? (
+                <p role="alert" className="text-sm text-rose-600">{optionError} Existing selections will be retained.</p>
+              ) : (
+                <p className="text-sm text-slate-500">
+                  Leave both lists empty to apply to all products and categories. When both are populated, existing coupon eligibility rules apply.
+                </p>
+              )}
+              <div className="grid gap-4 md:grid-cols-2">
+                <fieldset className="min-w-0">
+                  <legend className="mb-2 text-sm font-semibold text-[#041E42]">Applicable products</legend>
+                  <div className="max-h-56 space-y-2 overflow-y-auto rounded-2xl border border-slate-200 bg-[#F8FAFC] p-3">
+                    {products.length === 0 ? (
+                      <p className="text-sm text-slate-500">{loadingOptions ? "Loading…" : "No products available."}</p>
+                    ) : products.map((product) => (
+                      <label key={product.id} className="flex items-center gap-2 text-sm text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={form.productIds.includes(product.id)}
+                          onChange={() => updateField(
+                            "productIds",
+                            form.productIds.includes(product.id)
+                              ? form.productIds.filter((id) => id !== product.id)
+                              : [...form.productIds, product.id],
+                          )}
+                          className="h-4 w-4 rounded border-slate-300 text-[#041E42] focus:ring-[#D4AF37]"
+                        />
+                        <span>{product.name || `Product #${product.id}`}</span>
+                      </label>
+                    ))}
+                  </div>
+                </fieldset>
+                <fieldset className="min-w-0">
+                  <legend className="mb-2 text-sm font-semibold text-[#041E42]">Applicable categories</legend>
+                  <div className="max-h-56 space-y-2 overflow-y-auto rounded-2xl border border-slate-200 bg-[#F8FAFC] p-3">
+                    {categories.length === 0 ? (
+                      <p className="text-sm text-slate-500">{loadingOptions ? "Loading…" : "No categories available."}</p>
+                    ) : categories.map((category) => (
+                      <label key={category.id} className="flex items-center gap-2 text-sm text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={form.categoryIds.includes(category.id)}
+                          onChange={() => updateField(
+                            "categoryIds",
+                            form.categoryIds.includes(category.id)
+                              ? form.categoryIds.filter((id) => id !== category.id)
+                              : [...form.categoryIds, category.id],
+                          )}
+                          className="h-4 w-4 rounded border-slate-300 text-[#041E42] focus:ring-[#D4AF37]"
+                        />
+                        <span>{category.name || `Category #${category.id}`}</span>
+                      </label>
+                    ))}
+                  </div>
+                </fieldset>
+              </div>
+              <div className="flex flex-wrap gap-6">
+                <label className="flex items-center gap-3 text-sm text-slate-600">
+                  <input
+                    type="checkbox"
+                    checked={form.allowFreeShipping}
+                    onChange={(event) => updateField("allowFreeShipping", event.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-[#041E42] focus:ring-[#D4AF37]"
+                  />
+                  <span className="font-semibold text-[#041E42]">Allow free shipping</span>
+                </label>
+                <label className="flex items-center gap-3 text-sm text-slate-600">
+                  <input
+                    type="checkbox"
+                    checked={form.active}
+                    onChange={(event) => updateField("active", event.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-[#041E42] focus:ring-[#D4AF37]"
+                  />
+                  <span className="font-semibold text-[#041E42]">Active</span>
+                </label>
+              </div>
+            </section>
+
+            <div className="flex flex-col gap-3 border-t border-slate-200 pt-5 sm:flex-row sm:items-center sm:justify-between">
+              <button
+                type="submit"
+                disabled={saving}
+                className="inline-flex items-center justify-center rounded-full bg-[#041E42] px-5 py-2.5 text-sm font-medium text-white transition hover:bg-[#072e63] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {saving ? "Saving…" : selectedCoupon ? "Update coupon" : "Create coupon"}
+              </button>
+              <p className="text-sm text-[#4B5563]">Coupons are applied through the existing storefront discount logic.</p>
+            </div>
+          </form>
+        </section>
+      )}
     </div>
   );
 }
