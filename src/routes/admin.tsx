@@ -3121,6 +3121,7 @@ function CouponsPage() {
   const [optionError, setOptionError] = useState("");
   const [query, setQuery] = useState("");
   const [activeFilter, setActiveFilter] = useState("all");
+  const [editorOpen, setEditorOpen] = useState(false);
   const [selectedCoupon, setSelectedCoupon] = useState<CouponRecord | null>(null);
   const [form, setForm] = useState<CouponFormValues>(emptyCouponForm);
   const [formErrors, setFormErrors] = useState<Partial<Record<keyof CouponFormValues, string>>>({});
@@ -3199,12 +3200,21 @@ function CouponsPage() {
     setSelectedCoupon(coupon);
     setForm(couponFormFromRecord(coupon));
     setFormErrors({});
+    setEditorOpen(true);
+  };
+
+  const handleCreate = () => {
+    setSelectedCoupon(null);
+    setForm(emptyCouponForm());
+    setFormErrors({});
+    setEditorOpen(true);
   };
 
   const resetForm = () => {
     setSelectedCoupon(null);
     setForm(emptyCouponForm());
     setFormErrors({});
+    setEditorOpen(false);
   };
 
   const handleSubmit = async (event: FormEvent) => {
@@ -3264,134 +3274,191 @@ function CouponsPage() {
 
   return (
     <div className="space-y-6">
-      <section className="rounded-[24px] border border-slate-200 bg-white p-6 shadow-[0_20px_60px_-32px_rgba(4,30,66,0.28)]">
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-          <div>
-            <p className="text-[11px] uppercase tracking-[0.3em] text-[#D4AF37]">Coupon center</p>
-            <h2 className="mt-2 text-xl font-semibold text-[#041E42]">Coupons</h2>
-            {isParentContext && <p className="mt-2 text-xs font-semibold uppercase tracking-[0.22em] text-[#A16207]">Parent context • Read only</p>}
-          </div>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <label className="block">
-              <span className="sr-only">Search coupons</span>
-              <input
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-                placeholder="Search by code or value"
-                className={inputClassName}
-              />
-            </label>
-            <label className="block">
-              <span className="sr-only">Status</span>
-              <select value={activeFilter} onChange={(event) => setActiveFilter(event.target.value)} className={inputClassName}>
-                <option value="all">All coupons</option>
-                <option value="active">Active</option>
-                <option value="inactive">Inactive</option>
-              </select>
-            </label>
-          </div>
-        </div>
-      </section>
+      {(!editorOpen || isParentContext) && (
+        <>
+          <section className="rounded-[24px] border border-slate-200 bg-white p-6 shadow-[0_20px_60px_-32px_rgba(4,30,66,0.28)]">
+            <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+              <div>
+                <p className="text-[11px] uppercase tracking-[0.3em] text-[#D4AF37]">Coupon center</p>
+                <h2 className="mt-2 text-xl font-semibold text-[#041E42]">Coupons</h2>
+                {isParentContext && (
+                  <p className="mt-2 text-xs font-semibold uppercase tracking-[0.22em] text-[#A16207]">
+                    Parent context • Read only
+                  </p>
+                )}
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                <label className="block">
+                  <span className="sr-only">Search coupons</span>
+                  <input
+                    value={query}
+                    onChange={(event) => setQuery(event.target.value)}
+                    placeholder="Search by code or value"
+                    className={inputClassName}
+                  />
+                </label>
+                <label className="block">
+                  <span className="sr-only">Status</span>
+                  <select
+                    value={activeFilter}
+                    onChange={(event) => setActiveFilter(event.target.value)}
+                    className={inputClassName}
+                  >
+                    <option value="all">All coupons</option>
+                    <option value="active">Active</option>
+                    <option value="inactive">Inactive</option>
+                  </select>
+                </label>
+                {!isParentContext && (
+                  <button
+                    type="button"
+                    onClick={handleCreate}
+                    className="inline-flex items-center justify-center rounded-full bg-[#041E42] px-5 py-3 text-sm font-semibold text-white transition hover:bg-[#072e63]"
+                  >
+                    Create Coupon
+                  </button>
+                )}
+              </div>
+            </div>
+          </section>
 
-      {filtered.length === 0 ? (
-        <EmptyState title="No coupons found" description="Create a new coupon to launch your next luxury promotion." />
-      ) : (
-        <section className="rounded-[24px] border border-slate-200 bg-white p-6 shadow-[0_20px_60px_-32px_rgba(4,30,66,0.28)]">
-          <div className="overflow-x-auto">
-            <table className="min-w-full text-sm">
-              <thead>
-                <tr className="border-b border-[#E5E7EB] text-left text-[#6B7280]">
-                  <th className="py-3 pr-4">Code</th>
-                  <th className="py-3 pr-4">Type</th>
-                  <th className="py-3 pr-4">Discount</th>
-                  <th className="py-3 pr-4">Order value</th>
-                  <th className="py-3 pr-4">Usage</th>
-                  <th className="py-3 pr-4">Restrictions</th>
-                  <th className="py-3 pr-4">Validity</th>
-                  <th className="py-3 pr-4">Options</th>
-                  <th className="py-3 pr-4">Status</th>
-                  {!isParentContext && <th className="py-3">Actions</th>}
-                </tr>
-              </thead>
-              <tbody>
-                {filtered.map((coupon) => {
-                  const percentage = coupon.discountType?.toUpperCase() === "PERCENTAGE";
-                  const productIds = Array.isArray(coupon.productIds) ? coupon.productIds : [];
-                  const categoryIds = Array.isArray(coupon.categoryIds) ? coupon.categoryIds : [];
-                  return (
-                    <tr key={coupon.id} className="border-b border-[#F3F4F6] align-top hover:bg-[#FAFAFA]">
-                      <td className="py-3 pr-4 font-medium text-[#111111]">{coupon.code}</td>
-                      <td className="py-3 pr-4 text-[#4B5563]">{percentage ? "Percentage" : "Fixed amount"}</td>
-                      <td className="py-3 pr-4 text-[#4B5563]">
-                        {coupon.value == null ? "—" : percentage ? `${coupon.value}%` : formatCurrency(coupon.value)}
-                      </td>
-                      <td className="py-3 pr-4 text-[#4B5563]">
-                        <div>Min: {coupon.minOrderValue == null ? "—" : formatCurrency(coupon.minOrderValue)}</div>
-                        <div>Max: {coupon.maxOrderValue == null ? "—" : formatCurrency(coupon.maxOrderValue)}</div>
-                      </td>
-                      <td className="py-3 pr-4 text-[#4B5563]">
-                        <div>{coupon.usageCount ?? 0} / {coupon.usageLimit == null ? "Unlimited" : coupon.usageLimit}</div>
-                        <div className="text-xs">Per customer: {coupon.userUsageLimit == null ? "Unlimited" : coupon.userUsageLimit}</div>
-                      </td>
-                      <td className="max-w-xs py-3 pr-4 text-[#4B5563]">{couponRestrictionLabel(coupon, products, categories)}</td>
-                      <td className="min-w-52 py-3 pr-4 text-[#4B5563]">
-                        <div>Start: {formatCouponDateTime(coupon.startsAt, "No start")}</div>
-                        <div>End: {formatCouponDateTime(coupon.endsAt, "No expiry")}</div>
-                      </td>
-                      <td className="py-3 pr-4 text-[#4B5563]">
-                        <div>{coupon.allowFreeShipping ? "Free shipping" : "Standard shipping"}</div>
-                        <div className="text-xs">{productIds.length} product · {categoryIds.length} category restrictions</div>
-                      </td>
-                      <td className="py-3 pr-4">
-                        <span className={`inline-flex rounded-full px-2.5 py-1 text-xs font-semibold ${coupon.active ? "bg-emerald-100 text-emerald-700" : "bg-slate-100 text-slate-700"}`}>
-                          {coupon.active ? "Active" : "Inactive"}
-                        </span>
-                      </td>
-                      {!isParentContext && (
-                        <td className="py-3">
-                          <div className="flex flex-wrap gap-2">
-                            <button
-                              type="button"
-                              onClick={() => handleSelect(coupon)}
-                              className="rounded-full border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-[#041E42] hover:border-[#D4AF37] hover:bg-[#FFF8E8]"
-                            >
-                              Edit
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDelete(coupon.id)}
-                              className="rounded-full border border-rose-200 bg-white px-3 py-1 text-xs font-medium text-rose-600 hover:bg-rose-50"
-                            >
-                              Delete
-                            </button>
-                          </div>
-                        </td>
-                      )}
+          {filtered.length === 0 ? (
+            <EmptyState
+              title="No coupons found"
+              description="Create a new coupon to launch your next luxury promotion."
+            />
+          ) : (
+            <section className="rounded-[24px] border border-slate-200 bg-white p-6 shadow-[0_20px_60px_-32px_rgba(4,30,66,0.28)]">
+              <div className="overflow-x-auto">
+                <table className="min-w-full text-sm">
+                  <thead>
+                    <tr className="border-b border-[#E5E7EB] text-left text-[#6B7280]">
+                      <th className="py-3 pr-4">Code</th>
+                      <th className="py-3 pr-4">Type</th>
+                      <th className="py-3 pr-4">Discount</th>
+                      <th className="py-3 pr-4">Order value</th>
+                      <th className="py-3 pr-4">Usage</th>
+                      <th className="py-3 pr-4">Restrictions</th>
+                      <th className="py-3 pr-4">Validity</th>
+                      <th className="py-3 pr-4">Options</th>
+                      <th className="py-3 pr-4">Status</th>
+                      {!isParentContext && <th className="py-3">Actions</th>}
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </section>
+                  </thead>
+                  <tbody>
+                    {filtered.map((coupon) => {
+                      const percentage = coupon.discountType?.toUpperCase() === "PERCENTAGE";
+                      const productIds = Array.isArray(coupon.productIds) ? coupon.productIds : [];
+                      const categoryIds = Array.isArray(coupon.categoryIds) ? coupon.categoryIds : [];
+                      return (
+                        <tr
+                          key={coupon.id}
+                          className="border-b border-[#F3F4F6] align-top hover:bg-[#FAFAFA]"
+                        >
+                          <td className="py-3 pr-4 font-medium text-[#111111]">{coupon.code}</td>
+                          <td className="py-3 pr-4 text-[#4B5563]">
+                            {percentage ? "Percentage" : "Fixed amount"}
+                          </td>
+                          <td className="py-3 pr-4 text-[#4B5563]">
+                            {coupon.value == null
+                              ? "—"
+                              : percentage
+                                ? `${coupon.value}%`
+                                : formatCurrency(coupon.value)}
+                          </td>
+                          <td className="py-3 pr-4 text-[#4B5563]">
+                            <div>
+                              Min:{" "}
+                              {coupon.minOrderValue == null
+                                ? "—"
+                                : formatCurrency(coupon.minOrderValue)}
+                            </div>
+                            <div>
+                              Max:{" "}
+                              {coupon.maxOrderValue == null
+                                ? "—"
+                                : formatCurrency(coupon.maxOrderValue)}
+                            </div>
+                          </td>
+                          <td className="py-3 pr-4 text-[#4B5563]">
+                            <div>
+                              {coupon.usageCount ?? 0} /{" "}
+                              {coupon.usageLimit == null ? "Unlimited" : coupon.usageLimit}
+                            </div>
+                            <div className="text-xs">
+                              Per customer:{" "}
+                              {coupon.userUsageLimit == null ? "Unlimited" : coupon.userUsageLimit}
+                            </div>
+                          </td>
+                          <td className="max-w-xs py-3 pr-4 text-[#4B5563]">
+                            {couponRestrictionLabel(coupon, products, categories)}
+                          </td>
+                          <td className="min-w-52 py-3 pr-4 text-[#4B5563]">
+                            <div>Start: {formatCouponDateTime(coupon.startsAt, "No start")}</div>
+                            <div>End: {formatCouponDateTime(coupon.endsAt, "No expiry")}</div>
+                          </td>
+                          <td className="py-3 pr-4 text-[#4B5563]">
+                            <div>
+                              {coupon.allowFreeShipping ? "Free shipping" : "Standard shipping"}
+                            </div>
+                            <div className="text-xs">
+                              {productIds.length} product · {categoryIds.length} category restrictions
+                            </div>
+                          </td>
+                          <td className="py-3 pr-4">
+                            <span
+                              className={`inline-flex rounded-full px-2.5 py-1 text-xs font-semibold ${coupon.active ? "bg-emerald-100 text-emerald-700" : "bg-slate-100 text-slate-700"}`}
+                            >
+                              {coupon.active ? "Active" : "Inactive"}
+                            </span>
+                          </td>
+                          {!isParentContext && (
+                            <td className="py-3">
+                              <div className="flex flex-wrap gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => handleSelect(coupon)}
+                                  className="rounded-full border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-[#041E42] hover:border-[#D4AF37] hover:bg-[#FFF8E8]"
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDelete(coupon.id)}
+                                  className="rounded-full border border-rose-200 bg-white px-3 py-1 text-xs font-medium text-rose-600 hover:bg-rose-50"
+                                >
+                                  Delete
+                                </button>
+                              </div>
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+        </>
       )}
-
-      {!isParentContext && (
+      {editorOpen && !isParentContext && (
         <section className="rounded-[24px] border border-slate-200 bg-white p-6 shadow-[0_20px_60px_-32px_rgba(4,30,66,0.28)]">
           <div className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <p className="text-[11px] uppercase tracking-[0.3em] text-[#D4AF37]">Coupon editor</p>
-              <h2 className="mt-2 text-xl font-semibold text-[#041E42]">{selectedCoupon ? "Update coupon" : "Create new coupon"}</h2>
+              <h2 className="mt-2 text-xl font-semibold text-[#041E42]">
+                {selectedCoupon ? "Update Coupon" : "Create Coupon"}
+              </h2>
             </div>
-            {selectedCoupon && (
-              <button
-                type="button"
-                onClick={resetForm}
-                className="rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-[#041E42] hover:border-[#D4AF37] hover:bg-[#FFF8E8]"
-              >
-                New coupon
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={resetForm}
+              disabled={saving}
+              className="rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-[#041E42] hover:border-[#D4AF37] hover:bg-[#FFF8E8] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Cancel / Back to Coupons
+            </button>
           </div>
           <form className="space-y-6" onSubmit={handleSubmit}>
             <section className="space-y-4">
@@ -3628,7 +3695,7 @@ function CouponsPage() {
                 disabled={saving}
                 className="inline-flex items-center justify-center rounded-full bg-[#041E42] px-5 py-2.5 text-sm font-medium text-white transition hover:bg-[#072e63] disabled:cursor-not-allowed disabled:opacity-50"
               >
-                {saving ? "Saving…" : selectedCoupon ? "Update coupon" : "Create coupon"}
+                {saving ? "Saving…" : selectedCoupon ? "Update Coupon" : "Create Coupon"}
               </button>
               <p className="text-sm text-[#4B5563]">Coupons are applied through the existing storefront discount logic.</p>
             </div>
