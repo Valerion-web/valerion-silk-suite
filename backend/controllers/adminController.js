@@ -1303,22 +1303,26 @@ export const deleteAdminCoupon = async (req, res, next) => {
       res.status(400)
       throw new Error('Invalid coupon ID')
     }
-    const coupon = await prisma.coupon.findFirst({
-      where: storeScope(req, { id: couponId }),
-      include: { usages: { select: { id: true } } },
+    await prisma.$transaction(async (tx) => {
+      const coupon = await tx.coupon.findFirst({
+        where: storeScope(req, { id: couponId }),
+        include: { usages: { select: { id: true } } },
+      })
+      if (!coupon) {
+        res.status(404)
+        throw new Error('Coupon not found')
+      }
+
+      const hasUsageHistory = Number(coupon.usageCount || 0) > 0 || (coupon.usages && coupon.usages.length > 0)
+      if (hasUsageHistory) {
+        res.status(409)
+        throw new Error('This coupon has usage history and cannot be deleted. Deactivate it instead.')
+      }
+
+      await tx.couponProduct.deleteMany({ where: { couponId: coupon.id } })
+      await tx.couponCategory.deleteMany({ where: { couponId: coupon.id } })
+      await tx.coupon.delete({ where: { id: coupon.id } })
     })
-    if (!coupon) {
-      res.status(404)
-      throw new Error('Coupon not found')
-    }
-
-    const hasUsageHistory = Number(coupon.usageCount || 0) > 0 || (coupon.usages && coupon.usages.length > 0)
-    if (hasUsageHistory) {
-      res.status(409)
-      throw new Error('This coupon has usage history and cannot be deleted. Deactivate it instead.')
-    }
-
-    await prisma.coupon.delete({ where: { id: coupon.id } })
     res.json({ message: 'Coupon deleted successfully' })
   } catch (error) {
     next(error)
