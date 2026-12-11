@@ -8,6 +8,16 @@ test('deleteAdminCoupon uses an isolated transactional Prisma client', async (t)
     throw new Error('A database operation used the root Prisma client instead of the transaction client')
   }
   const fakePrisma = {
+    $transaction: async () => {
+      throw new Error('Test transaction has not been configured')
+    },
+    order: { findFirst: unexpectedRootCall },
+    shipment: {},
+    shipmentOperation: {},
+    shipmentManifest: {},
+    payment: {},
+    paymentRefund: {},
+    shipmentReconciliationAudit: {},
     coupon: { findFirst: unexpectedRootCall, delete: unexpectedRootCall },
     couponProduct: { deleteMany: unexpectedRootCall },
     couponCategory: { deleteMany: unexpectedRootCall },
