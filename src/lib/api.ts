@@ -32,6 +32,17 @@ function getCsrfToken() {
   }
 }
 
+export async function ensureCsrfToken() {
+  let token = getCsrfToken();
+  if (!token) {
+    const response = await apiFetch("/api/auth/csrf");
+    if (!response.ok) throw new Error("Unable to prepare authenticated request");
+    token = getCsrfToken();
+  }
+  if (!token) throw new Error("Unable to prepare authenticated request");
+  return token;
+}
+
 export function apiHeaders(headers?: HeadersInit, method?: string) {
   const result = new Headers(headers);
   if (!result.has("x-store-slug")) result.set("x-store-slug", storeSlug);

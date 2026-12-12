@@ -103,6 +103,7 @@ export const createPhoneOtpHandlers = ({
   controls = phoneOtpControls,
   hashPassword = (password) => bcrypt.hash(password, 10),
   sessionIssuer = issueAuthSession,
+  sessionCookieName = 'token',
   logger = console,
   requestIdFactory = randomUUID,
 } = {}) => {
@@ -245,7 +246,7 @@ export const createPhoneOtpHandlers = ({
     }
 
     try {
-      const sanitizedUser = sessionIssuer(user, res)
+      const sanitizedUser = sessionIssuer(user, res, { cookieName: sessionCookieName })
       return res.status(201).json({ user: sanitizedUser, message: 'Registration successful' })
     } catch (error) {
       logRegistrationFailure({ logger, requestIdFactory, req, stage: 'session_issuance', reasonCode: 'PHONE_REGISTRATION_SESSION_ISSUANCE_FAILED', error })
@@ -294,7 +295,7 @@ export const createPhoneOtpHandlers = ({
 
       const user = identity?.user
       if (!isEligiblePhoneCustomer(user, req.store.id)) return res.status(401).json({ message: genericAuthFailure })
-      const sanitizedUser = sessionIssuer(user, res)
+      const sanitizedUser = sessionIssuer(user, res, { cookieName: sessionCookieName })
       return res.status(200).json({ user: sanitizedUser, message: 'Login successful' })
     } catch {
       return res.status(500).json({ message: genericAuthFailure })
@@ -347,3 +348,4 @@ export const createPhoneOtpHandlers = ({
 }
 
 export const phoneOtpHandlers = createPhoneOtpHandlers()
+export const customerPhoneOtpHandlers = createPhoneOtpHandlers({ sessionCookieName: 'customer_token' })

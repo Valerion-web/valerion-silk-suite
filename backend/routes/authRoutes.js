@@ -1,8 +1,20 @@
 import express from 'express'
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit'
-import { createGoogleLoginHandler, googleLoginNonce, loginUser, logoutUser, registerUser, getProfile } from '../controllers/authController.js'
-import { phoneOtpHandlers } from '../controllers/phoneOtpController.js'
-import { protect } from '../middleware/authMiddleware.js'
+import {
+  adminLoginUser,
+  createGoogleLoginHandler,
+  customerGoogleLoginNonce,
+  customerLoginUser,
+  googleLoginNonce,
+  getProfile,
+  loginUser,
+  logoutAdminUser,
+  logoutCustomerUser,
+  logoutUser,
+  registerUser,
+} from '../controllers/authController.js'
+import { customerPhoneOtpHandlers, phoneOtpHandlers } from '../controllers/phoneOtpController.js'
+import { protect, protectAdmin, protectCustomer } from '../middleware/authMiddleware.js'
 import { normalizeIndianPhone } from '../services/indianPhoneNumber.js'
 import { phoneOtpControls } from '../services/phoneOtpControls.js'
 
@@ -98,8 +110,17 @@ const googleLoginLimiter = rateLimit({
 })
 
 const googleLoginUser = createGoogleLoginHandler()
+export const customerGoogleLoginUser = createGoogleLoginHandler({
+  sessionCookieName: 'customer_token',
+  nonceCookiePath: '/api/auth/customer/google',
+  nonceScope: 'customer',
+})
 
-export const createAuthRouter = ({ otpHandlers = phoneOtpHandlers, otpControls = phoneOtpControls } = {}) => {
+export const createAuthRouter = ({
+  otpHandlers = phoneOtpHandlers,
+  customerOtpHandlers = customerPhoneOtpHandlers,
+  otpControls = phoneOtpControls,
+} = {}) => {
   const router = express.Router()
   const phoneOtpLimiter = (kind) => (req, res, next) => {
     const phone = normalizeIndianPhone(req.body?.phone)
@@ -116,6 +137,24 @@ export const createAuthRouter = ({ otpHandlers = phoneOtpHandlers, otpControls =
 
   router.post('/register', registerLimiter, registerUser)
   router.post('/login', loginLimiter, loginUser)
+  router.post('/admin/login', loginLimiter, adminLoginUser)
+  router.get('/admin/profile', protectAdmin, getProfile)
+  router.post('/admin/logout', logoutAdminUser)
+  router.post('/customer/login', loginLimiter, customerLoginUser)
+  router.post('/customer/register', registerLimiter, registerUser)
+  router.get('/customer/profile', protectCustomer, getProfile)
+  router.post('/customer/logout', logoutCustomerUser)
+  router.get('/customer/google/nonce', protectGoogleLoginRequest, customerGoogleLoginNonce)
+  router.post('/customer/google', googleLoginLimiter, protectGoogleLoginRequest, customerGoogleLoginUser)
+  router.post('/customer/phone/register/send', protectPhoneOtpRequest, phoneOtpSendLimiter, customerOtpHandlers.sendOtp)
+  router.post('/customer/phone/register/verify', protectPhoneOtpRequest, phoneOtpVerifyLimiter, customerOtpHandlers.registerVerify)
+  router.post('/customer/phone/register', protectPhoneOtpRequest, phoneOtpVerifyLimiter, customerOtpHandlers.registerVerify)
+  router.post('/customer/phone/login/send', protectPhoneOtpRequest, phoneOtpSendLimiter, customerOtpHandlers.sendOtp)
+  router.post('/customer/phone/login/verify', protectPhoneOtpRequest, phoneOtpVerifyLimiter, customerOtpHandlers.loginVerify)
+  router.post('/customer/phone/send-otp', protectPhoneOtpRequest, phoneOtpSendLimiter, customerOtpHandlers.sendOtp)
+  router.post('/customer/phone/login', protectPhoneOtpRequest, phoneOtpVerifyLimiter, customerOtpHandlers.loginVerify)
+  router.post('/customer/phone/link/send', protectCustomer, protectPhoneOtpRequest, phoneOtpSendLimiter, customerOtpHandlers.linkSend)
+  router.post('/customer/phone/link/verify', protectCustomer, protectPhoneOtpRequest, phoneOtpVerifyLimiter, customerOtpHandlers.linkVerify)
   router.get('/csrf', (req, res) => res.set('Cache-Control', 'no-store').status(204).end())
   router.get('/google/nonce', protectGoogleLoginRequest, googleLoginNonce)
   router.post('/google', googleLoginLimiter, protectGoogleLoginRequest, googleLoginUser)
@@ -128,7 +167,7 @@ export const createAuthRouter = ({ otpHandlers = phoneOtpHandlers, otpControls =
   router.post('/phone/login', protectPhoneOtpRequest, phoneOtpVerifyLimiter, otpHandlers.loginVerify)
   router.post('/phone/link/send', protect, protectPhoneOtpRequest, phoneOtpSendLimiter, otpHandlers.linkSend)
   router.post('/phone/link/verify', protect, protectPhoneOtpRequest, phoneOtpVerifyLimiter, otpHandlers.linkVerify)
-  router.post('/logout', protect, logoutUser)
+  router.post('/logout', logoutUser)
   router.get('/profile', protect, getProfile)
 
   return router

@@ -49,9 +49,9 @@ app.use('/api/products', productRoutes)
 app.use('/api/categories', categoryRouter)
 app.use('/api/brands', brandRouter)
 app.use('/api/auth', authRoutes)
+app.use('/api/admin', adminRoutes)
 app.use('/api', customerRoutes)
 app.use('/api/payments/razorpay', razorpayRoutes)
-app.use('/api/admin', adminRoutes)
 
 app.get('/', (req, res) => {
   res.json({ message: 'House of Valerion API is running' })
@@ -77,7 +77,14 @@ const startServer = async () => {
     console.log(`   - POST http://localhost:${PORT}/api/auth/register`)
     console.log(`   - POST http://localhost:${PORT}/api/auth/login`)
     console.log(`   - POST http://localhost:${PORT}/api/auth/logout`)
-    console.log(`   - GET  http://localhost:${PORT}/api/auth/profile\n`)
+    console.log(`   - GET  http://localhost:${PORT}/api/auth/profile`)
+    console.log(`   - POST http://localhost:${PORT}/api/auth/admin/login`)
+    console.log(`   - GET  http://localhost:${PORT}/api/auth/admin/profile`)
+    console.log(`   - POST http://localhost:${PORT}/api/auth/admin/logout`)
+    console.log(`   - POST http://localhost:${PORT}/api/auth/customer/login`)
+    console.log(`   - POST http://localhost:${PORT}/api/auth/customer/register`)
+    console.log(`   - GET  http://localhost:${PORT}/api/auth/customer/profile`)
+    console.log(`   - POST http://localhost:${PORT}/api/auth/customer/logout\n`)
   })
 }
 
