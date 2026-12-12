@@ -94,7 +94,7 @@ const makeRequest = ({ storeId = 8, adminId = 55, body = {} } = {}) => ({
 
 test('COD collection route requires authenticated admin, orders capability, and concrete-store scope', async () => {
   const source = await readFile(routesPath, 'utf8')
-  assert.match(source, /router\.use\(protect,\s*requireAdmin\)/)
+  assert.match(source, /router\.use\(protectAdmin,\s*requireAdmin\)/)
   assert.match(
     source,
     /router\.post\('\/orders\/:id\/cod-collection',\s*requireCapability\('orders'\),\s*requireConcreteStore,\s*collectAdminCodPayment\)/,

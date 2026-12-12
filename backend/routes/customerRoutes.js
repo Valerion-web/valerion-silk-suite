@@ -1,5 +1,5 @@
 import express from 'express'
-import { protect } from '../middleware/authMiddleware.js'
+import { protectCustomer } from '../middleware/authMiddleware.js'
 import { requireConcreteStore } from '../middleware/storeMiddleware.js'
 import {
   getCouponSuggestions,
@@ -24,7 +24,7 @@ import {
 } from '../controllers/customerCommerceController.js'
 
 const router = express.Router()
-router.use(protect)
+router.use(protectCustomer)
 
 const requireCustomer = (req, res, next) => {
   if (req.user?.role !== 'CUSTOMER') {
