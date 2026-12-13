@@ -14,7 +14,7 @@ mock.module(new URL('../controllers/razorpayController.js', import.meta.url).hre
   },
 })
 mock.module(new URL('../middleware/authMiddleware.js', import.meta.url).href, {
-  namedExports: { protect: middleware },
+  namedExports: { protectCustomer: middleware },
 })
 mock.module(new URL('../middleware/storeMiddleware.js', import.meta.url).href, {
   namedExports: { requireConcreteStore: middleware },

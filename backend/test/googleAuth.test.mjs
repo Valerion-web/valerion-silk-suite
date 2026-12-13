@@ -5,9 +5,14 @@ import { after, test } from 'node:test'
 import {
   createGoogleLoginHandler,
   createGoogleLoginNonceHandler,
+  customerGoogleLoginNonce,
   createLoginUserHandler,
 } from '../controllers/authController.js'
-import { protectGoogleLoginRequest } from '../routes/authRoutes.js'
+import {
+  createAuthRouter,
+  customerGoogleLoginUser,
+  protectGoogleLoginRequest,
+} from '../routes/authRoutes.js'
 import { createGoogleNonceStore, GOOGLE_NONCE_TTL_MS } from '../services/googleNonceStore.js'
 
 const testClientId = 'haston-test-web-client-id'
@@ -213,6 +218,85 @@ test('valid nonce succeeds once and the same nonce cannot be replayed', async ()
   await handler(makeRequest(), replayResponse)
   assert.equal(replayResponse.statusCode, 401)
   assert.equal(replayResponse.cookies.token, undefined)
+})
+
+test('Customer-scoped Google login uses its scoped nonce and issues only customer_token', async () => {
+  const user = makeUser()
+  const database = makeDatabase({
+    users: [user],
+    identities: [{ id: 1, provider: 'google', providerSubject: 'google-subject-123', userId: user.id }],
+  })
+  const nonceStore = createGoogleNonceStore()
+  const cookiePath = '/api/auth/customer/google'
+  const nonceResponse = makeResponse()
+  createGoogleLoginNonceHandler({ nonceStore, cookiePath, nonceScope: 'customer' })(makeRequest(), nonceResponse)
+
+  assert.equal(nonceResponse.statusCode, 200)
+  assert.equal(nonceResponse.cookies.google_login_nonce.options.path, cookiePath)
+
+  const handler = createGoogleLoginHandler({
+    prismaClient: database.client,
+    nonceStore,
+    sessionCookieName: 'customer_token',
+    nonceCookiePath: cookiePath,
+    nonceScope: 'customer',
+    verifyCredential: async (_credential, audience) => makeGooglePayload({
+      aud: audience,
+      nonce: nonceResponse.body.nonce,
+    }),
+  })
+  const response = makeResponse()
+  const request = makeRequest({ nonce: nonceResponse.body.nonce })
+  request.headers.cookie = `csrf_token=${testCsrfToken}; google_login_nonce=${nonceResponse.body.nonce}`
+  await handler(request, response)
+
+  assert.equal(response.statusCode, 200)
+  assert.equal(response.cookies.customer_token.options.httpOnly, true)
+  assert.equal(response.cookies.token, undefined)
+  assert.equal(response.cookies.admin_token, undefined)
+  assert.equal(response.body.token, undefined)
+  assert.equal(response.clearedCookies[0].options.path, cookiePath)
+})
+
+test('Google nonces cannot be reused across legacy and Customer routes', async () => {
+  const database = makeDatabase()
+  const nonceStore = createGoogleNonceStore()
+  const legacyNonceResponse = makeResponse()
+  const customerNonceResponse = makeResponse()
+  createGoogleLoginNonceHandler({ nonceStore })(makeRequest(), legacyNonceResponse)
+  createGoogleLoginNonceHandler({
+    nonceStore,
+    cookiePath: '/api/auth/customer/google',
+    nonceScope: 'customer',
+  })(makeRequest(), customerNonceResponse)
+
+  const legacyNonce = legacyNonceResponse.body.nonce
+  const customerNonce = customerNonceResponse.body.nonce
+  const legacyNonceOnCustomer = createGoogleLoginHandler({
+    prismaClient: database.client,
+    nonceStore,
+    sessionCookieName: 'customer_token',
+    nonceCookiePath: '/api/auth/customer/google',
+    nonceScope: 'customer',
+    verifyCredential: async (_credential, audience) => makeGooglePayload({ aud: audience, nonce: legacyNonce }),
+  })
+  const customerResponse = makeResponse()
+  await legacyNonceOnCustomer(makeRequest({ nonce: legacyNonce }), customerResponse)
+  assert.equal(customerResponse.statusCode, 401)
+  assert.equal(nonceStore.has(legacyNonce, 'legacy'), true)
+  assert.equal(nonceStore.has(legacyNonce, 'customer'), false)
+
+  const customerNonceOnLegacy = createGoogleLoginHandler({
+    prismaClient: database.client,
+    nonceStore,
+    nonceScope: 'legacy',
+    verifyCredential: async (_credential, audience) => makeGooglePayload({ aud: audience, nonce: customerNonce }),
+  })
+  const legacyResponse = makeResponse()
+  await customerNonceOnLegacy(makeRequest({ nonce: customerNonce }), legacyResponse)
+  assert.equal(legacyResponse.statusCode, 401)
+  assert.equal(nonceStore.has(customerNonce, 'customer'), true)
+  assert.equal(nonceStore.has(customerNonce, 'legacy'), false)
 })
 
 test('new Google identity creates a CUSTOMER in the current store with an unusable password hash', async () => {
@@ -452,4 +536,18 @@ test('Google login requests require an allowlisted Origin and matching CSRF toke
   assert.equal(runGuard({ origin: 'https://attacker.example' }).response.statusCode, 403)
   assert.equal(runGuard({ csrfHeader: 'mismatch' }).response.statusCode, 403)
   assert.equal(runGuard({ method: 'GET', cookie: '' }).nextCalled, true)
+})
+
+test('Customer-scoped Google routes use the scoped nonce and login handlers', () => {
+  const router = createAuthRouter()
+  const routeFor = (path, method) => router.stack.find((layer) => (
+    layer.route?.path === path && layer.route.methods[method]
+  ))
+
+  assert.equal(routeFor('/customer/google/nonce', 'get').route.stack.at(-1).handle, customerGoogleLoginNonce)
+  assert.equal(routeFor('/customer/google', 'post').route.stack.at(-1).handle, customerGoogleLoginUser)
+  assert.equal(routeFor('/customer/google/nonce', 'get').route.stack[0].handle, protectGoogleLoginRequest)
+  assert.equal(routeFor('/customer/google', 'post').route.stack[1].handle, protectGoogleLoginRequest)
+  assert.equal(routeFor('/google/nonce', 'get').route.stack[0].handle, protectGoogleLoginRequest)
+  assert.equal(routeFor('/google', 'post').route.stack[1].handle, protectGoogleLoginRequest)
 })

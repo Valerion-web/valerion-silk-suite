@@ -14,6 +14,12 @@ const getCookie = (req, name) => {
   return cookie ? cookie.slice(`${name}=`.length) : null
 }
 
+const hasCookie = (req, name) => {
+  const cookieHeader = req.headers.cookie
+  return typeof cookieHeader === 'string' &&
+    cookieHeader.split(';').some((entry) => entry.trim().startsWith(`${name}=`))
+}
+
 const setCsrfCookie = (res, token) => {
   res.cookie(CSRF_COOKIE_NAME, token, {
     ...(isProduction() ? { domain: '.haston.in' } : {}),
@@ -38,11 +44,9 @@ const csrfMiddleware = (req, res, next) => {
 
   if (SAFE_METHODS.has(req.method)) return next()
 
-  const authCookie = getCookie(req, 'token')
-  const authHeader = req.headers.authorization || req.headers.Authorization
-
-  // Explicit bearer authentication remains compatible during the cookie migration.
-  if (!authCookie || (typeof authHeader === 'string' && authHeader.startsWith('Bearer '))) return next()
+  const hasAuthCookie = ['token', 'admin_token', 'customer_token'].some((name) => hasCookie(req, name))
+  // Bearer-only requests remain compatible; cookie-authenticated requests always require CSRF.
+  if (!hasAuthCookie) return next()
 
   const csrfHeader = req.get(CSRF_HEADER_NAME)
   if (!csrfHeader || csrfHeader !== csrfCookie) {

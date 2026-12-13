@@ -1,5 +1,5 @@
 import express from 'express'
-import { protect } from '../middleware/authMiddleware.js'
+import { protectCustomer } from '../middleware/authMiddleware.js'
 import { requireConcreteStore } from '../middleware/storeMiddleware.js'
 import {
   createLegacyRazorpayOrder,
@@ -8,7 +8,7 @@ import {
 } from '../controllers/razorpayController.js'
 
 const router = express.Router()
-router.use(protect, requireConcreteStore)
+router.use(protectCustomer, requireConcreteStore)
 router.post('/order', createLegacyRazorpayOrder)
 router.post('/verify', verifyRazorpayPayment)
 router.post('/v2/order', createRazorpayOrder)

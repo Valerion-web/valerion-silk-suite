@@ -7,7 +7,7 @@ const routesPath = new URL('../routes/adminRoutes.js', import.meta.url)
 
 test('shipment administration endpoints remain behind admin, orders, and concrete-store authorization', async () => {
   const source = await readFile(routesPath, 'utf8')
-  assert.match(source, /router\.use\(protect,\s*requireAdmin\)/)
+  assert.match(source, /router\.use\(protectAdmin,\s*requireAdmin\)/)
   assert.match(source, /router\.get\('\/shipments\/:id\/operations',\s*requireCapability\('orders'\),\s*requireConcreteStore,/)
   assert.match(source, /router\.post\(\s*'\/shipments\/:id\/reconciliation',\s*requireSuperAdmin,\s*requireConcreteStore,/)
   assert.match(source, /router\.post\(\s*'\/shipments\/:id\/release-abandoned-worker-lease',\s*requireSuperAdmin,\s*requireConcreteStore,/)

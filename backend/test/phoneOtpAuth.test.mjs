@@ -4,9 +4,14 @@ import express from 'express'
 import jwt from 'jsonwebtoken'
 import { test } from 'node:test'
 import { createLoginUserHandler } from '../controllers/authController.js'
-import { createPhoneOtpHandlers } from '../controllers/phoneOtpController.js'
-import { createAuthRouter } from '../routes/authRoutes.js'
+import {
+  createPhoneOtpHandlers,
+  customerPhoneOtpHandlers,
+  phoneOtpHandlers,
+} from '../controllers/phoneOtpController.js'
+import { createAuthRouter, protectPhoneOtpRequest } from '../routes/authRoutes.js'
 import csrfMiddleware from '../middleware/csrfMiddleware.js'
+import { protectCustomer } from '../middleware/authMiddleware.js'
 import { createConsumedPhoneOtpClaimer } from '../services/consumedPhoneOtp.js'
 import { normalizeIndianPhone } from '../services/indianPhoneNumber.js'
 import { createMsg91OtpService } from '../services/msg91OtpService.js'
@@ -65,7 +70,7 @@ const makeDatabase = () => {
   return { client, state }
 }
 
-const createHandlers = (database = makeDatabase()) => {
+const createHandlers = (database = makeDatabase(), { sessionCookieName = 'token' } = {}) => {
   const consumed = new Set()
   const handlers = createPhoneOtpHandlers({
     prismaClient: database.client,
@@ -77,6 +82,7 @@ const createHandlers = (database = makeDatabase()) => {
       return true
     },
     hashPassword: async (password) => `hashed:${password}`,
+    sessionCookieName,
   })
   return { handlers, database }
 }
@@ -104,6 +110,8 @@ test('OTP registration creates a customer and phone identity together', async ()
   }), response)
 
   assert.equal(response.statusCode, 201)
+  assert.equal(response.cookies.token.options.httpOnly, true)
+  assert.equal(response.cookies.customer_token, undefined)
   assert.equal(database.state.users.length, 1)
   assert.equal(database.state.users[0].email, 'new@example.test')
   assert.equal(database.state.users[0].password, 'hashed:password-123')
@@ -127,6 +135,30 @@ test('OTP login supports an existing account with null email and password', asyn
   assert.equal(response.body.user.email, null)
   assert.equal(database.state.identities[0].providerSubject, phone)
   assert.equal(jwt.verify(response.cookies.token.value, process.env.JWT_SECRET).email, null)
+})
+
+test('Customer-scoped OTP registration and login issue only customer_token', async () => {
+  const { handlers, database } = createHandlers(makeDatabase(), { sessionCookieName: 'customer_token' })
+  const registration = makeResponse()
+  await handlers.registerVerify(makeRequest({
+    body: { phone, otp: '765432', name: 'Scoped Customer', email: 'scoped@example.test', password: 'password-123' },
+  }), registration)
+
+  assert.equal(registration.statusCode, 201)
+  assert.equal(registration.cookies.customer_token.options.httpOnly, true)
+  assert.equal(registration.cookies.token, undefined)
+  assert.equal(registration.cookies.admin_token, undefined)
+  assert.equal(registration.body.token, undefined)
+  assert.equal(database.state.users[0].role, 'CUSTOMER')
+
+  const login = makeResponse()
+  await handlers.loginVerify(makeRequest({ body: { phone, otp: '765433' } }), login)
+  assert.equal(login.statusCode, 200)
+  assert.equal(login.cookies.customer_token.options.httpOnly, true)
+  assert.equal(login.cookies.token, undefined)
+  assert.equal(login.cookies.admin_token, undefined)
+  assert.equal(login.body.token, undefined)
+  assert.equal(jwt.verify(login.cookies.customer_token.value, process.env.JWT_SECRET).id, database.state.users[0].id)
 })
 
 test('an OTP claim cannot be replayed for login', async () => {
@@ -254,6 +286,22 @@ test('phone OTP routes reject missing Origin and mismatched CSRF before handlers
     body: JSON.stringify({ phone }),
   })
   assert.equal(mismatchedCsrf.status, 403)
+})
+
+test('Customer-scoped OTP routes retain legacy routes and require Customer auth for phone linking', () => {
+  const router = createAuthRouter()
+  const routeFor = (path, method) => router.stack.find((layer) => (
+    layer.route?.path === path && layer.route.methods[method]
+  ))
+
+  assert.equal(routeFor('/phone/login/verify', 'post').route.stack.at(-1).handle, phoneOtpHandlers.loginVerify)
+  assert.equal(routeFor('/customer/phone/login/verify', 'post').route.stack.at(-1).handle, customerPhoneOtpHandlers.loginVerify)
+  assert.equal(routeFor('/phone/register/verify', 'post').route.stack.at(-1).handle, phoneOtpHandlers.registerVerify)
+  assert.equal(routeFor('/customer/phone/register/verify', 'post').route.stack.at(-1).handle, customerPhoneOtpHandlers.registerVerify)
+  assert.equal(routeFor('/customer/phone/login/verify', 'post').route.stack[0].handle, protectPhoneOtpRequest)
+  assert.equal(routeFor('/customer/phone/register/verify', 'post').route.stack[0].handle, protectPhoneOtpRequest)
+  assert.equal(routeFor('/customer/phone/link/send', 'post').route.stack[0].handle, protectCustomer)
+  assert.equal(routeFor('/customer/phone/link/verify', 'post').route.stack[0].handle, protectCustomer)
 })
 
 test('phone OTP send limits and cooldowns are enforced', () => {

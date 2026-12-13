@@ -636,6 +636,110 @@ export const createAddress = async (req, res, next) => {
   }
 }
 
+export const updateAddress = async (req, res, next) => {
+  try {
+    const addressId = Number(req.params.id)
+    if (!Number.isSafeInteger(addressId) || addressId < 1) {
+      res.status(400)
+      throw new Error('A valid address id is required')
+    }
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      res.status(400)
+      throw new Error('Address details are required')
+    }
+
+    const addressData = {}
+    for (const field of ['name', 'label', 'line1', 'city', 'state', 'postalCode', 'country']) {
+      if (req.body[field] === undefined) continue
+      if (typeof req.body[field] !== 'string' || !req.body[field].trim()) {
+        res.status(400)
+        throw new Error(`${field} is required`)
+      }
+      addressData[field] = req.body[field].trim()
+    }
+    for (const field of ['line2', 'phone']) {
+      if (req.body[field] === undefined) continue
+      if (req.body[field] !== null && typeof req.body[field] !== 'string') {
+        res.status(400)
+        throw new Error(`${field} must be a string or null`)
+      }
+      addressData[field] = typeof req.body[field] === 'string' ? req.body[field].trim() || null : null
+    }
+    if (Object.keys(addressData).length === 0) {
+      res.status(400)
+      throw new Error('At least one address field is required')
+    }
+
+    const address = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${req.user.id} FOR UPDATE`
+      const ownedAddress = await tx.address.findFirst({
+        where: { id: addressId, userId: req.user.id },
+        select: { id: true },
+      })
+      if (!ownedAddress) return null
+      return tx.address.update({
+        where: { id: addressId },
+        data: addressData,
+      })
+    })
+
+    if (!address) {
+      res.status(404)
+      throw new Error('Address not found')
+    }
+    res.json(address)
+  } catch (error) {
+    next(error)
+  }
+}
+
+export const deleteAddress = async (req, res, next) => {
+  try {
+    const addressId = Number(req.params.id)
+    if (!Number.isSafeInteger(addressId) || addressId < 1) {
+      res.status(400)
+      throw new Error('A valid address id is required')
+    }
+
+    const result = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${req.user.id} FOR UPDATE`
+      const ownedAddress = await tx.address.findFirst({
+        where: { id: addressId, userId: req.user.id },
+        select: { id: true, isDefault: true },
+      })
+      if (!ownedAddress) return null
+
+      await tx.address.delete({ where: { id: addressId } })
+      if (ownedAddress.isDefault) {
+        await tx.address.updateMany({
+          where: { userId: req.user.id },
+          data: { isDefault: false },
+        })
+        const nextAddress = await tx.address.findFirst({
+          where: { userId: req.user.id },
+          orderBy: { id: 'asc' },
+          select: { id: true },
+        })
+        if (nextAddress) {
+          await tx.address.update({
+            where: { id: nextAddress.id },
+            data: { isDefault: true },
+          })
+        }
+      }
+      return { message: 'Address deleted' }
+    })
+
+    if (!result) {
+      res.status(404)
+      throw new Error('Address not found')
+    }
+    res.json(result)
+  } catch (error) {
+    next(error)
+  }
+}
+
 export const setAddressDefault = async (req, res, next) => {
   try {
     const addressId = Number(req.params.id)

@@ -12,30 +12,50 @@ const getJwtSecret = () => {
   return secret
 }
 
-const getTokenCookie = (req) => {
+const getCookie = (req, name) => {
   const cookieHeader = req.headers.cookie
   if (typeof cookieHeader !== 'string') return null
 
-  const tokenCookie = cookieHeader.split(';').map((entry) => entry.trim()).find((entry) => entry.startsWith('token='))
-  if (!tokenCookie) return null
+  const cookie = cookieHeader.split(';').map((entry) => entry.trim()).find((entry) => entry.startsWith(`${name}=`))
+  if (!cookie) return null
 
-  const value = tokenCookie.slice('token='.length)
+  const value = cookie.slice(name.length + 1)
   try {
     return decodeURIComponent(value)
   } catch {
-    return value
+    return null
   }
 }
 
-export const protect = async (req, res, next) => {
-  try {
-    const cookieToken = getTokenCookie(req)
-    const authHeader = req.headers.authorization || req.headers.Authorization
-    const bearerToken = typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
-      ? authHeader.slice('Bearer '.length)
-      : null
-    const token = cookieToken || bearerToken
+const getBearerToken = (req) => {
+  const authHeader = req.headers.authorization || req.headers.Authorization
+  return typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+    ? authHeader.slice('Bearer '.length)
+    : null
+}
 
+const getSessionToken = (req, cookieName, allowLegacyCookie, allowBearer) => {
+  const scopedToken = getCookie(req, cookieName)
+  if (scopedToken) return scopedToken
+
+  if (allowLegacyCookie && cookieName !== 'token') {
+    const legacyToken = getCookie(req, 'token')
+    if (legacyToken) return legacyToken
+  }
+
+  return allowBearer ? getBearerToken(req) : null
+}
+
+export const createAuthMiddleware = ({
+  prismaClient = prisma,
+  cookieName = 'token',
+  accountType = 'any',
+  allowLegacyCookie = false,
+  allowBearer = false,
+  adminContextResolver = resolveAdminContext,
+} = {}) => async (req, res, next) => {
+  try {
+    const token = getSessionToken(req, cookieName, allowLegacyCookie, allowBearer)
     if (!token) {
       res.status(401)
       throw new Error('Authorization token missing')
@@ -54,12 +74,12 @@ export const protect = async (req, res, next) => {
     }
 
     const userId = Number(decoded.id)
-    if (Number.isNaN(userId)) {
+    if (!Number.isInteger(userId)) {
       res.status(401)
       throw new Error('Invalid token payload')
     }
 
-    const user = await prisma.user.findUnique({ where: { id: userId } })
+    const user = await prismaClient.user.findUnique({ where: { id: userId } })
     if (!user) {
       res.status(401)
       throw new Error('User not found')
@@ -70,8 +90,18 @@ export const protect = async (req, res, next) => {
       throw new Error('User account is inactive')
     }
 
+    if (accountType === 'admin' && !ADMIN_ROLES.has(user.role)) {
+      res.status(403)
+      throw new Error('Admin access required')
+    }
+
+    if (accountType === 'customer' && user.role !== 'CUSTOMER') {
+      res.status(403)
+      throw new Error('Customer access required')
+    }
+
     if (ADMIN_ROLES.has(user.role)) {
-      const adminContext = await resolveAdminContext(req, user)
+      const adminContext = await adminContextResolver(req, user)
       if (!adminContext) {
         res.status(401)
         throw new Error('Admin is not assigned to this store')
@@ -83,6 +113,10 @@ export const protect = async (req, res, next) => {
         res.status(403)
         throw new Error('Customer authentication requires a child ecommerce store context')
       }
+      if (accountType === 'customer' && (!req.store || user.storeId !== req.store.id)) {
+        res.status(401)
+        throw new Error('User is not a member of this store')
+      }
       if (req.store && user.storeId !== req.store.id) {
         res.status(401)
         throw new Error('User is not a member of this store')
@@ -93,11 +127,11 @@ export const protect = async (req, res, next) => {
     req.user = user
     next()
   } catch (error) {
-    if (error.name === 'TokenExpiredError') {
+    if (error?.name === 'TokenExpiredError') {
       res.status(401)
       return next(new Error('Token expired'))
     }
-    if (error.name === 'JsonWebTokenError') {
+    if (error?.name === 'JsonWebTokenError') {
       res.status(401)
       return next(new Error('Invalid token'))
     }
@@ -105,8 +139,16 @@ export const protect = async (req, res, next) => {
   }
 }
 
+export const protect = createAuthMiddleware({
+  cookieName: 'token',
+  allowLegacyCookie: true,
+  allowBearer: true,
+})
+export const protectAdmin = createAuthMiddleware({ cookieName: 'admin_token', accountType: 'admin' })
+export const protectCustomer = createAuthMiddleware({ cookieName: 'customer_token', accountType: 'customer' })
+
 export const requireAdmin = (req, res, next) => {
-  if (!req.user || !req.adminContext) {
+  if (!req.user || !ADMIN_ROLES.has(req.user.role) || !req.adminContext) {
     res.status(403)
     return next(new Error('Admin access required'))
   }

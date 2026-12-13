@@ -12,7 +12,7 @@ import test from 'node:test'
 import { createProductImageUpload, uploadProductImages } from '../controllers/adminController.js'
 import { errorHandler } from '../middleware/errorMiddleware.js'
 import adminRoutes from '../routes/adminRoutes.js'
-import { protect, requireAdmin } from '../middleware/authMiddleware.js'
+import { protectAdmin, requireAdmin } from '../middleware/authMiddleware.js'
 import { requireConcreteStore } from '../middleware/storeMiddleware.js'
 
 const uploadDirectory = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'uploads', 'products')
@@ -22,7 +22,7 @@ const imageFormats = [
   { format: 'webp', extension: '.webp', mimeType: 'image/webp' },
 ]
 const productImageRoute = adminRoutes.stack.find((layer) => layer.route?.path === '/product-images')
-const adminRouteGuards = adminRoutes.stack.filter((layer) => layer.name === 'protect' || layer.name === 'requireAdmin')
+const adminRouteGuards = adminRoutes.stack.filter((layer) => layer.handle === protectAdmin || layer.handle === requireAdmin)
 
 const makePng = (width = 2, height = 2) => sharp({
   create: { width, height, channels: 3, background: '#4488cc' },
@@ -137,7 +137,7 @@ test('product image upload re-encodes supported raster formats with generated fi
 
 test('production admin route keeps authentication, admin, products and concrete-store guards', async (t) => {
   assert.ok(productImageRoute)
-  assert.deepEqual(adminRouteGuards.map((layer) => layer.handle), [protect, requireAdmin])
+  assert.deepEqual(adminRouteGuards.map((layer) => layer.handle), [protectAdmin, requireAdmin])
   assert.deepEqual(productImageRoute.route.stack.slice(1).map((layer) => layer.handle), [
     requireConcreteStore,
     uploadProductImages,

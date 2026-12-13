@@ -44,22 +44,23 @@ const sanitizeUser = (user) => ({
 
 const registrationAcknowledgement = { message: 'If the details are eligible, the account request was processed.' }
 
-const setAuthCookie = (res, token) => {
+const setAuthCookie = (res, name, token) => {
   const isProduction = process.env.NODE_ENV === 'production'
-  res.cookie('token', token, {
+  res.cookie(name, token, {
     httpOnly: true,
     secure: isProduction,
     sameSite: isProduction ? 'none' : 'lax',
     maxAge: 7 * 24 * 60 * 60 * 1000,
+    path: '/',
   })
 }
 
-export const issueAuthSession = (user, res, token = createToken(user)) => {
-  setAuthCookie(res, token)
+export const issueAuthSession = (user, res, { token = createToken(user), cookieName = 'token' } = {}) => {
+  setAuthCookie(res, cookieName, token)
   return sanitizeUser(user)
 }
 
-const googleNonceCookieOptions = () => {
+const googleNonceCookieOptions = (cookiePath = '/api/auth/google') => {
   const isProduction = process.env.NODE_ENV === 'production'
   return {
     ...(isProduction ? { domain: '.haston.in' } : {}),
@@ -67,7 +68,7 @@ const googleNonceCookieOptions = () => {
     secure: isProduction,
     sameSite: isProduction ? 'none' : 'lax',
     maxAge: GOOGLE_NONCE_TTL_MS,
-    path: '/api/auth/google',
+    path: cookiePath,
   }
 }
 
@@ -85,14 +86,18 @@ const getRequestCookie = (req, name) => {
   }
 }
 
-const clearGoogleNonceCookie = (res) => {
-  const { maxAge, ...options } = googleNonceCookieOptions()
+const clearGoogleNonceCookie = (res, cookiePath = '/api/auth/google') => {
+  const { maxAge, ...options } = googleNonceCookieOptions(cookiePath)
   res.clearCookie('google_login_nonce', options)
 }
 
 const isHastonStoreContext = (req) => req.contextType === 'STORE' && req.store?.slug === 'haston' && Number.isInteger(req.store.id)
 
-export const createGoogleLoginNonceHandler = ({ nonceStore = googleNonceStore } = {}) => (req, res) => {
+export const createGoogleLoginNonceHandler = ({
+  nonceStore = googleNonceStore,
+  cookiePath = '/api/auth/google',
+  nonceScope = 'legacy',
+} = {}) => (req, res) => {
   if (!process.env.GOOGLE_CLIENT_ID?.trim()) {
     return res.status(503).json({ message: 'Google sign-in is not configured' })
   }
@@ -101,13 +106,17 @@ export const createGoogleLoginNonceHandler = ({ nonceStore = googleNonceStore } 
   }
 
   const nonce = crypto.randomBytes(32).toString('base64url')
-  nonceStore.issue(nonce)
-  res.cookie('google_login_nonce', nonce, googleNonceCookieOptions())
+  nonceStore.issue(nonce, nonceScope)
+  res.cookie('google_login_nonce', nonce, googleNonceCookieOptions(cookiePath))
   res.set('Cache-Control', 'no-store')
   return res.status(200).json({ nonce })
 }
 
 export const googleLoginNonce = createGoogleLoginNonceHandler()
+export const customerGoogleLoginNonce = createGoogleLoginNonceHandler({
+  cookiePath: '/api/auth/customer/google',
+  nonceScope: 'customer',
+})
 
 export const registerUser = async (req, res, next) => {
   try {
@@ -150,6 +159,7 @@ export const registerUser = async (req, res, next) => {
           name,
           email: normalizedEmail,
           password: hashedPassword,
+          role: 'CUSTOMER',
           storeId: req.store.id,
         },
       })
@@ -171,7 +181,12 @@ export const registerUser = async (req, res, next) => {
   }
 }
 
-export const createLoginUserHandler = ({ prismaClient = prisma } = {}) => async (req, res, next) => {
+export const createLoginUserHandler = ({
+  prismaClient = prisma,
+  accountType = 'any',
+  sessionCookieName = 'token',
+  adminContextResolver = resolveAdminContext,
+} = {}) => async (req, res, next) => {
   try {
     const { email, password } = req.body || {}
     const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : ''
@@ -204,8 +219,18 @@ export const createLoginUserHandler = ({ prismaClient = prisma } = {}) => async 
       throw new Error('Authentication failed')
     }
 
+    if (accountType === 'admin' && !ADMIN_ROLES.has(user.role)) {
+      res.status(401)
+      throw new Error('Authentication failed')
+    }
+
+    if (accountType === 'customer' && user.role !== 'CUSTOMER') {
+      res.status(401)
+      throw new Error('Authentication failed')
+    }
+
     if (ADMIN_ROLES.has(user.role)) {
-      const adminContext = await resolveAdminContext(req, user)
+      const adminContext = await adminContextResolver(req, user)
       if (!adminContext) {
         res.status(401)
         throw new Error('Authentication failed')
@@ -234,14 +259,17 @@ export const createLoginUserHandler = ({ prismaClient = prisma } = {}) => async 
     }
 
     let sanitizedUser
+    let token
     try {
-      sanitizedUser = issueAuthSession(user, res)
+      token = createToken(user)
+      sanitizedUser = issueAuthSession(user, res, { token, cookieName: sessionCookieName })
     } catch (tokenErr) {
       res.status(500)
       throw new Error('Authentication failed')
     }
 
-    res.status(200).json({ user: sanitizedUser, message: 'Login successful' })
+    const response = { user: sanitizedUser, message: 'Login successful' }
+    res.status(200).json(response)
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Internal server error'
     if (!res.headersSent) {
@@ -252,6 +280,14 @@ export const createLoginUserHandler = ({ prismaClient = prisma } = {}) => async 
 }
 
 export const loginUser = createLoginUserHandler()
+export const adminLoginUser = createLoginUserHandler({
+  accountType: 'admin',
+  sessionCookieName: 'admin_token',
+})
+export const customerLoginUser = createLoginUserHandler({
+  accountType: 'customer',
+  sessionCookieName: 'customer_token',
+})
 
 const findGoogleIdentity = (prismaClient, providerSubject) => prismaClient.authIdentity.findUnique({
   where: { provider_providerSubject: { provider: 'google', providerSubject } },
@@ -281,17 +317,27 @@ const googleAccountConflict = (res) => res.status(409).json({
   message: 'An account may already exist for this Google email. Sign in with the existing account before linking Google.',
 })
 
-const completeGoogleLogin = (user, res) => {
+const completeGoogleLogin = (user, res, cookieName) => {
   let token
   try {
     token = createToken(user)
   } catch {
     return res.status(500).json({ message: 'Google authentication failed' })
   }
-  return res.status(200).json({ user: issueAuthSession(user, res, token), message: 'Login successful' })
+  return res.status(200).json({
+    user: issueAuthSession(user, res, { token, cookieName }),
+    message: 'Login successful',
+  })
 }
 
-export const createGoogleLoginHandler = ({ prismaClient = prisma, verifyCredential = verifyGoogleIdToken, nonceStore = googleNonceStore } = {}) => async (req, res) => {
+export const createGoogleLoginHandler = ({
+  prismaClient = prisma,
+  verifyCredential = verifyGoogleIdToken,
+  nonceStore = googleNonceStore,
+  sessionCookieName = 'token',
+  nonceCookiePath = '/api/auth/google',
+  nonceScope = 'legacy',
+} = {}) => async (req, res) => {
   const nonce = getRequestCookie(req, 'google_login_nonce')
 
   if (!isHastonStoreContext(req)) {
@@ -318,11 +364,11 @@ export const createGoogleLoginHandler = ({ prismaClient = prisma, verifyCredenti
   if (!isUsableGooglePayload(payload, clientId, nonce)) {
     return res.status(401).json({ message: 'Google authentication failed' })
   }
-  if (!nonceStore.consume(nonce)) {
-    clearGoogleNonceCookie(res)
+  if (!nonceStore.consume(nonce, nonceScope)) {
+    clearGoogleNonceCookie(res, nonceCookiePath)
     return res.status(401).json({ message: 'Google authentication failed' })
   }
-  clearGoogleNonceCookie(res)
+  clearGoogleNonceCookie(res, nonceCookiePath)
 
   const providerSubject = payload.sub.trim()
   const email = payload.email.trim().toLowerCase()
@@ -333,7 +379,7 @@ export const createGoogleLoginHandler = ({ prismaClient = prisma, verifyCredenti
       if (!isCustomerInCurrentStore(identity.user, req)) {
         return res.status(401).json({ message: 'Google authentication failed' })
       }
-      return completeGoogleLogin(identity.user, res)
+      return completeGoogleLogin(identity.user, res, sessionCookieName)
     }
 
     const existingUser = await prismaClient.user.findUnique({ where: { email } })
@@ -361,7 +407,7 @@ export const createGoogleLoginHandler = ({ prismaClient = prisma, verifyCredenti
       return createdUser
     })
 
-    return completeGoogleLogin(user, res)
+    return completeGoogleLogin(user, res, sessionCookieName)
   } catch (error) {
     if (error?.code === 'P2002') {
       try {
@@ -370,7 +416,7 @@ export const createGoogleLoginHandler = ({ prismaClient = prisma, verifyCredenti
           if (!isCustomerInCurrentStore(racedIdentity.user, req)) {
             return res.status(401).json({ message: 'Google authentication failed' })
           }
-          return completeGoogleLogin(racedIdentity.user, res)
+          return completeGoogleLogin(racedIdentity.user, res, sessionCookieName)
         }
 
         const racedEmail = await prismaClient.user.findUnique({ where: { email } })
@@ -383,12 +429,27 @@ export const createGoogleLoginHandler = ({ prismaClient = prisma, verifyCredenti
   }
 }
 
-export const logoutUser = async (req, res) => {
-  res.clearCookie('token', {
+const clearAuthCookie = (res, name) => {
+  res.clearCookie(name, {
     httpOnly: true,
     secure: process.env.NODE_ENV === 'production',
     sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+    path: '/',
   })
+}
+
+export const logoutUser = async (req, res) => {
+  clearAuthCookie(res, 'token')
+  res.json({ message: 'Logged out successfully' })
+}
+
+export const logoutAdminUser = async (req, res) => {
+  clearAuthCookie(res, 'admin_token')
+  res.json({ message: 'Logged out successfully' })
+}
+
+export const logoutCustomerUser = async (req, res) => {
+  clearAuthCookie(res, 'customer_token')
   res.json({ message: 'Logged out successfully' })
 }
 

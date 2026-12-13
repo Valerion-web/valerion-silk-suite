@@ -1,11 +1,13 @@
 import express from 'express'
-import { protect } from '../middleware/authMiddleware.js'
+import { protectCustomer } from '../middleware/authMiddleware.js'
 import { requireConcreteStore } from '../middleware/storeMiddleware.js'
 import {
   getCouponSuggestions,
   getCart,
   getAddresses,
   createAddress,
+  updateAddress,
+  deleteAddress,
   setAddressDefault,
   addCartItem,
   updateCartItem,
@@ -24,7 +26,7 @@ import {
 } from '../controllers/customerCommerceController.js'
 
 const router = express.Router()
-router.use(protect)
+router.use(protectCustomer)
 
 const requireCustomer = (req, res, next) => {
   if (req.user?.role !== 'CUSTOMER') {
@@ -38,6 +40,8 @@ router.get('/coupons/suggestions', requireCustomer, requireConcreteStore, getCou
 router.get('/addresses', requireConcreteStore, getAddresses)
 router.post('/addresses', requireConcreteStore, createAddress)
 router.put('/addresses/:id/default', requireConcreteStore, setAddressDefault)
+router.patch('/addresses/:id', requireConcreteStore, updateAddress)
+router.delete('/addresses/:id', requireConcreteStore, deleteAddress)
 
 router.get('/cart', requireConcreteStore, getCart)
 router.post('/cart/items', requireConcreteStore, addCartItem)

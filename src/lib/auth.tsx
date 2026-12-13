@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, ensureCsrfToken } from "@/lib/api";
 
 export type User = {
   id: number;
@@ -134,10 +134,23 @@ const authFetch = async (path: string, options: RequestInit = {}) => {
   return data
 }
 
+const adminAuthFetch = async (path: string, options: RequestInit = {}) => {
+  const headers = new Headers(options.headers);
+  if (["POST", "PUT", "PATCH", "DELETE"].includes(String(options.method || "GET").toUpperCase())) {
+    headers.set("X-CSRF-Token", await ensureCsrfToken());
+  }
+  return authFetch(path, { ...options, headers });
+};
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<User | null>(null);
+  const [adminUser, setAdminUser] = useState<User | null>(null);
+  const [customerUser, setCustomerUser] = useState<User | null>(null);
   const [hydrated, setHydrated] = useState(false);
   const navigate = useNavigate();
+  const location = useLocation();
+  const isAdminArea = location.pathname.startsWith("/admin") ||
+    (typeof window !== "undefined" && window.location.hostname === "admin.haston.in");
+  const user = isAdminArea ? adminUser : customerUser;
   const isLoggingOutRef = useRef(false);
 
   const applyDevAdminSession = useCallback(async () => {
@@ -148,80 +161,99 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     const { email, password } = getDevAdminCredentials();
     if (!email || !password) {
-      setUser(null);
-      window.localStorage.removeItem(USER_KEY);
+      setAdminUser(null);
       setHydrated(true);
       return;
     }
 
     try {
-      const data = await authFetch("/api/auth/login", {
+      const data = await adminAuthFetch("/api/auth/admin/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email, password }),
       });
 
-      if (data?.user) {
-        setUser(data.user);
-        window.localStorage.setItem(USER_KEY, JSON.stringify(data.user));
+      if (isUser(data?.user) && hasAdminRole(data.user)) {
+        setAdminUser(data.user);
         setHydrated(true);
         return;
       }
     } catch {
     }
 
-    setUser(null);
-    window.localStorage.removeItem(USER_KEY);
+    setAdminUser(null);
     setHydrated(true);
   }, []);
 
   useEffect(() => {
-    const storedUser = typeof window !== "undefined" ? window.localStorage.getItem(USER_KEY) : null;
-    if (storedUser) {
-      try {
-        setUser(JSON.parse(storedUser));
-      } catch {
-        setUser(null);
+    let active = true;
+    setHydrated(false);
+
+    if (isAdminArea) {
+      setAdminUser(null);
+      if (typeof window !== "undefined") window.localStorage.removeItem(USER_KEY);
+    } else {
+      const storedUser = typeof window !== "undefined" ? window.localStorage.getItem(USER_KEY) : null;
+      if (storedUser) {
+        try {
+          setCustomerUser(JSON.parse(storedUser));
+        } catch {
+          setCustomerUser(null);
+        }
       }
     }
+
     const restoreSession = async () => {
       const isLocalDevHost = typeof window !== "undefined" && ["localhost", "127.0.0.1", "0.0.0.0"].includes(window.location.hostname);
       const isDevBypassRequested = typeof window !== "undefined" && window.location.search.includes("dev_admin=1");
 
       try {
-        if (import.meta.env.DEV && isLocalDevHost && isDevBypassRequested) {
+        if (isAdminArea && import.meta.env.DEV && isLocalDevHost && isDevBypassRequested) {
           await applyDevAdminSession();
           return;
         }
-      } catch (e) {
-        // ignore
+      } catch {
+        // Continue with the normal profile request if the development bypass fails.
       }
 
       try {
-        const profile = await authFetch("/api/auth/profile", {
-        });
-        setUser(profile.user);
+        const profile = await authFetch(isAdminArea ? "/api/auth/admin/profile" : "/api/auth/profile");
+        if (isAdminArea && (!isUser(profile.user) || !hasAdminRole(profile.user))) {
+          throw new Error("An authorized Admin session is required");
+        }
+        if (active) {
+          if (isAdminArea) setAdminUser(profile.user);
+          else setCustomerUser(profile.user);
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        if (isLocalDevHost && /401|403|Unauthorized|Authentication failed/i.test(message)) {
+        if (isAdminArea && isLocalDevHost && /401|403|Unauthorized|Authentication failed/i.test(message)) {
           await applyDevAdminSession();
           return;
         }
-        setUser(null);
-        window.localStorage.removeItem(USER_KEY);
+        if (active) {
+          if (isAdminArea) setAdminUser(null);
+          else {
+            setCustomerUser(null);
+            if (typeof window !== "undefined") window.localStorage.removeItem(USER_KEY);
+          }
+        }
       } finally {
-        setHydrated(true);
+        if (active) setHydrated(true);
       }
     };
 
     restoreSession();
-  }, []);
+    return () => {
+      active = false;
+    };
+  }, [applyDevAdminSession, isAdminArea]);
 
   useEffect(() => {
     if (!hydrated || typeof window === "undefined") return;
 
-    if (user) {
-      window.localStorage.setItem(USER_KEY, JSON.stringify(user));
+    if (customerUser && !hasAdminRole(customerUser)) {
+      window.localStorage.setItem(USER_KEY, JSON.stringify(customerUser));
     } else {
       window.localStorage.removeItem(USER_KEY);
     }
@@ -231,7 +263,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const isLoggingOut = isLoggingOutRef.current;
       isLoggingOutRef.current = false;
       if (pathname.startsWith("/admin") && pathname !== "/admin/login" && !isLoggingOut) {
-        navigate("/", { replace: true });
+        navigate("/admin/login", { replace: true });
       }
       return;
     }
@@ -249,17 +281,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (pathname.startsWith("/admin") && pathname !== "/admin/login") {
       navigate("/admin/login", { replace: true });
     }
-  }, [user, hydrated, navigate]);
+  }, [user, customerUser, hydrated, navigate, location.pathname]);
 
   const signIn = useCallback(async (email: string, password: string) => {
     try {
-      const data = await authFetch("/api/auth/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password }),
-      });
-      setUser(data.user);
-      if (typeof window !== "undefined") {
+      const data = await (isAdminArea ? adminAuthFetch : authFetch)(
+        isAdminArea ? "/api/auth/admin/login" : "/api/auth/login",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email, password }),
+        },
+      );
+      if (isAdminArea && (!isUser(data.user) || !hasAdminRole(data.user))) {
+        throw new Error("An authorized Admin account is required");
+      }
+      if (isAdminArea) setAdminUser(data.user);
+      else setCustomerUser(data.user);
+      if (!isAdminArea && typeof window !== "undefined" && !hasAdminRole(data.user)) {
         window.localStorage.setItem(USER_KEY, JSON.stringify(data.user));
       }
       toast.success("Signed in successfully", {
@@ -272,7 +311,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       toast.error(message, { className: "luxury-toast" });
       throw error;
     }
-  }, []);
+  }, [isAdminArea]);
 
   const signUp = useCallback(async (name: string, email: string, password: string) => {
     try {
@@ -282,8 +321,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         body: JSON.stringify({ name, email, password }),
       });
       if (isUser(data.user)) {
-        setUser(data.user);
-        if (typeof window !== "undefined") {
+        setCustomerUser(data.user);
+        if (typeof window !== "undefined" && !hasAdminRole(data.user)) {
           window.localStorage.setItem(USER_KEY, JSON.stringify(data.user));
         }
       }
@@ -315,7 +354,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       const data = await phoneAuthFetch("/api/auth/phone/login/verify", { phone, otp });
       if (!isUser(data.user)) throw new Error("Unable to process phone authentication response");
-      setUser(data.user);
+      setCustomerUser(data.user);
       if (typeof window !== "undefined") window.localStorage.setItem(USER_KEY, JSON.stringify(data.user));
       toast.success("Signed in successfully", {
         description: `Welcome back, ${data.user.name}`,
@@ -338,7 +377,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       const data = await phoneAuthFetch("/api/auth/phone/register/verify", { name, email, password, phone, otp });
       if (!isUser(data.user)) throw new Error("Unable to process phone authentication response");
-      setUser(data.user);
+      setCustomerUser(data.user);
       if (typeof window !== "undefined") window.localStorage.setItem(USER_KEY, JSON.stringify(data.user));
       toast.success("Account created", { description: `Welcome, ${data.user.name}`, className: "luxury-toast" });
     } catch (error) {
@@ -360,29 +399,51 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const signOut = useCallback(async () => {
+    if (isAdminArea) {
+      try {
+        const options: RequestInit = {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+        };
+        await adminAuthFetch("/api/auth/admin/logout", options);
+        isLoggingOutRef.current = true;
+        setAdminUser(null);
+        navigate("/admin/login", { replace: true });
+        toast("Signed out", { className: "luxury-toast" });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Unable to sign out";
+        toast.error(message, { className: "luxury-toast" });
+        throw error;
+      }
+      return;
+    }
+
     try {
-      await apiFetch("/api/auth/logout", {
+      const options: RequestInit = {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
         },
-      });
+      };
+      await apiFetch("/api/auth/logout", options);
     } catch {
       // ignore logout errors
     } finally {
       isLoggingOutRef.current = true;
-      setUser(null);
-      if (typeof window !== "undefined") {
+      if (isAdminArea) setAdminUser(null);
+      else setCustomerUser(null);
+      if (!isAdminArea && typeof window !== "undefined") {
         window.localStorage.removeItem(USER_KEY);
       }
       navigate("/admin/login", { replace: true });
       toast("Signed out", { className: "luxury-toast" });
     }
-  }, [navigate]);
+  }, [isAdminArea, navigate]);
 
   const updateUser = useCallback((patch: Partial<User>) => {
-    setUser((u) => (u ? { ...u, ...patch } : u));
-  }, []);
+    const setCurrentUser = isAdminArea ? setAdminUser : setCustomerUser;
+    setCurrentUser((currentUser) => (currentUser ? { ...currentUser, ...patch } : currentUser));
+  }, [isAdminArea]);
 
   const value = useMemo(
     () => ({

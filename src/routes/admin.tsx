@@ -725,7 +725,7 @@ function AdminRoutePage() {
   }
 
   if (!hasAdminRole(user) && !isLoggingOut) {
-    return <Navigate to="/" replace />;
+    return <Navigate to="/admin/login" replace />;
   }
 
   const breadcrumbItems = location.pathname

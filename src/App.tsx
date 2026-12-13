@@ -60,8 +60,9 @@ function AppShell() {
   const isAdminHost =
     typeof window !== "undefined" &&
     window.location.hostname === "admin.haston.in";
+  const isAdminRoutePath = pathname === "/admin" || pathname.startsWith("/admin/");
 
-  if (pathname === "/" && isAdminHost) {
+  if (isAdminHost && !isAdminRoutePath) {
     return <Navigate to="/admin/login" replace />;
   }
 
