@@ -1,5 +1,6 @@
 import express from 'express'
 import { protectAdmin, requireAdmin, requireCapability, requireSuperAdmin } from '../middleware/authMiddleware.js'
+import { notFound } from '../middleware/errorMiddleware.js'
 import { requireConcreteStore } from '../middleware/storeMiddleware.js'
 import { receiveBulkProductImportFiles, validateBulkProductImportRequest } from '../controllers/bulkProductImportController.js'
 import { uploadAdminCategoryImage } from '../controllers/categoryImageUploadController.js'
@@ -121,5 +122,7 @@ router.post('/manifests', requireCapability('orders'), requireConcreteStore, cre
 router.get('/manifests/:id/operations', requireCapability('orders'), requireConcreteStore, getAdminShipmentManifestOperations)
 router.post('/manifests/:id/print', requireCapability('orders'), requireConcreteStore, printAdminShipmentManifest)
 router.get('/orders/:id', requireCapability('orders'), getAdminOrderById)
+
+router.use(notFound)
 
 export default router

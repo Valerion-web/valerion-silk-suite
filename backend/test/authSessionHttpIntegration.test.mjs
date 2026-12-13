@@ -429,9 +429,36 @@ test('mounted Express auth routes isolate sessions and preserve legacy cookie fl
   })).status, 200)
 
   assert.equal((await request(baseUrl, '/api/admin/orders', { cookies: [adminCookie] })).status, 200)
+  assert.equal((await request(baseUrl, '/api/admin/not-a-route', { cookies: [adminCookie] })).status, 404)
   assert.equal((await request(baseUrl, '/api/cart', { cookies: [customerCookie] })).status, 200)
   assert.equal((await request(baseUrl, '/api/admin/orders', { cookies: [customerCookie] })).status, 401)
   assert.equal((await request(baseUrl, '/api/cart', { cookies: [adminCookie] })).status, 401)
+
+  const addressRequests = [
+    { method: 'GET', path: '/api/addresses' },
+    { method: 'POST', path: '/api/addresses', body: {} },
+    { method: 'PATCH', path: '/api/addresses/1', body: { line1: 'Updated Road' } },
+    { method: 'DELETE', path: '/api/addresses/1', body: {} },
+    { method: 'PUT', path: '/api/addresses/1/default', body: {} },
+  ]
+  for (const addressRequest of addressRequests) {
+    const options = { method: addressRequest.method, body: addressRequest.body }
+    assert.equal(
+      (await request(baseUrl, addressRequest.path, options)).status,
+      401,
+      `${addressRequest.method} ${addressRequest.path} requires authentication`,
+    )
+    assert.equal(
+      (await request(baseUrl, addressRequest.path, { ...options, cookies: [adminCookie] })).status,
+      401,
+      `${addressRequest.method} ${addressRequest.path} rejects Admin authentication`,
+    )
+    assert.equal(
+      (await request(baseUrl, addressRequest.path, { ...options, cookies: [customerCookie] })).status,
+      200,
+      `${addressRequest.method} ${addressRequest.path} accepts Customer authentication`,
+    )
+  }
 
   const noOrigin = await request(baseUrl, '/api/auth/customer/google/nonce', { origin: null })
   assert.equal(noOrigin.status, 403)
