@@ -21,6 +21,7 @@ const INVALID_WEBHOOK_MESSAGE = 'Invalid webhook request'
 const PROVIDER_REFERENCE_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
 const INVALID_CAPTURE_CODE = 'INVALID_RAZORPAY_CAPTURE'
 const INVALID_REFUND_CODE = 'INVALID_RAZORPAY_REFUND'
+const LATE_RAZORPAY_PAYMENT_AFTER_COD = 'LATE_RAZORPAY_PAYMENT_AFTER_COD'
 const MAX_REFUND_AMOUNT_PAISE = 2_147_483_647
 const REFUND_RECONCILIATION_MESSAGE = 'Payment refund requires manual fulfillment review.'
 
@@ -110,7 +111,9 @@ export const extractWebhookDetails = (payload) => {
   const providerPaymentId = isOrderEvent ? null : entity.id
   if (!validReference(providerOrderId) && !validReference(providerPaymentId)) return null
   const isCapturedEvent = eventType === 'payment.captured'
-  if (isCapturedEvent && (!validReference(providerOrderId)
+  const isAuthorizedEvent = eventType === 'payment.authorized'
+  const includesPaymentAmount = isCapturedEvent || isAuthorizedEvent
+  if (includesPaymentAmount && (!validReference(providerOrderId)
     || !validReference(providerPaymentId)
     || !Number.isSafeInteger(entity.amount)
     || entity.amount < 1
@@ -121,8 +124,8 @@ export const extractWebhookDetails = (payload) => {
     eventType,
     providerOrderId: validReference(providerOrderId) ? providerOrderId.trim() : null,
     providerPaymentId: validReference(providerPaymentId) ? providerPaymentId.trim() : null,
-    amount: isCapturedEvent ? entity.amount : null,
-    currency: isCapturedEvent ? entity.currency : null,
+    amount: includesPaymentAmount ? entity.amount : null,
+    currency: includesPaymentAmount ? entity.currency : null,
   }
 }
 
@@ -221,6 +224,63 @@ const createOrFindEvent = async (db, { providerEventId, eventType, paymentId, no
     })
   }
 }
+
+const rejectClaimedWebhookEvent = async (db, {
+  providerEventId,
+  processingLeaseToken,
+  reason,
+  reconciliationDetails,
+}) => {
+  const rejected = await db.paymentWebhookEvent.updateMany({
+    where: { provider: 'RAZORPAY', providerEventId, status: 'PROCESSING', processingLeaseToken },
+    data: {
+      status: 'REJECTED',
+      rejectionReason: reason,
+      ...(reconciliationDetails ? { reconciliationDetails } : {}),
+      processingLeaseToken: null,
+      processingStartedAt: null,
+      processedAt: null,
+      failedAt: null,
+      lastError: null,
+    },
+  })
+  if (rejected.count !== 1) {
+    throw new Error('Webhook terminal rejection could not be recorded by the active processing lease')
+  }
+  return { processed: false, rejected: true, rejectionReason: reason }
+}
+
+const recordLateRazorpayPayment = async (tx, currentPayment, providerPaymentId, eventType) => {
+  const paymentWithProviderId = await tx.payment.findFirst({
+    where: { provider: 'RAZORPAY', providerPaymentId },
+  })
+  if (paymentWithProviderId && paymentWithProviderId.id !== currentPayment.id) {
+    throw new InvalidCaptureError()
+  }
+
+  const status = currentPayment.status === 'REFUNDED'
+    ? 'REFUNDED'
+    : eventType === 'payment.captured' || currentPayment.status === 'CAPTURED'
+      ? 'CAPTURED'
+      : 'AUTHORIZED'
+  const recorded = await tx.payment.updateMany({
+    where: {
+      id: currentPayment.id,
+      provider: 'RAZORPAY',
+      providerOrderId: currentPayment.providerOrderId,
+      providerPaymentId: currentPayment.providerPaymentId,
+    },
+    data: { providerPaymentId, status },
+  })
+  if (recorded.count !== 1) throw new InvalidCaptureError()
+}
+
+const lateRazorpayReconciliationDetails = ({ providerOrderId, providerPaymentId, amount, currency }) => ({
+  providerOrderId,
+  providerPaymentId,
+  amountPaise: amount,
+  currency,
+})
 
 export const createWebhookProcessor = ({
   prismaClient = prisma,
@@ -375,6 +435,58 @@ export const createWebhookProcessor = ({
           const activeRefunds = await activeRefundsForPayment(tx, currentPayment.id)
           await updateShipmentForRefund(tx, currentPayment, activeRefunds.length > 0, clock())
         }, { isolationLevel: 'Serializable' })
+      } else if (eventType === 'payment.authorized') {
+        if (payment) {
+          const terminalRejectionReason = await prismaClient.$transaction(async (tx) => {
+            const checkoutRequest = {
+              user: { id: payment.userId },
+              store: { id: payment.storeId },
+              body: { idempotencyKey: payment.idempotencyKey },
+            }
+            await lockCheckout(tx, checkoutRequest)
+            await tx.$queryRaw`SELECT "id" FROM "Payment" WHERE "id" = ${payment.id} FOR UPDATE`
+            const currentPayment = await tx.payment.findFirst({
+              where: { id: payment.id, provider: 'RAZORPAY' },
+            })
+            if (!currentPayment
+              || currentPayment.providerOrderId !== providerOrderId
+              || (currentPayment.providerPaymentId && currentPayment.providerPaymentId !== providerPaymentId)
+              || (amount !== null && (!Number.isSafeInteger(amount)
+                || amount !== paiseFromPaymentAmount(currentPayment.amount)
+                || currency !== currentPayment.currency
+                || (currentPayment.checkoutSnapshot
+                  && amount !== Math.round(Number(currentPayment.checkoutSnapshot.total) * 100))))) {
+              throw new InvalidCaptureError()
+            }
+            if (!currentPayment.idempotencyKey) return null
+            const codPayment = await tx.payment.findFirst({
+              where: {
+                userId: currentPayment.userId,
+                storeId: currentPayment.storeId,
+                idempotencyKey: currentPayment.idempotencyKey,
+                provider: 'COD',
+                status: { in: ['PENDING_COLLECTION', 'COD_COLLECTED'] },
+              },
+            })
+            if (!codPayment) return null
+            await recordLateRazorpayPayment(tx, currentPayment, providerPaymentId, eventType)
+            return LATE_RAZORPAY_PAYMENT_AFTER_COD
+          }, { isolationLevel: 'Serializable' })
+          if (terminalRejectionReason) {
+            const rejection = await rejectClaimedWebhookEvent(prismaClient, {
+              providerEventId,
+              processingLeaseToken,
+              reason: terminalRejectionReason,
+              reconciliationDetails: lateRazorpayReconciliationDetails({
+                providerOrderId,
+                providerPaymentId,
+                amount,
+                currency,
+              }),
+            })
+            return rejection
+          }
+        }
       } else if (eventType === 'payment.captured') {
         if (!payment) throw new InvalidCaptureError()
         const terminalRejectionReason = await prismaClient.$transaction(async (tx) => {
@@ -405,6 +517,20 @@ export const createWebhookProcessor = ({
             || !currentPayment.idempotencyKey
             || !currentPayment.paymentAttemptKey) {
             throw new InvalidCaptureError()
+          }
+
+          const codPayment = await tx.payment.findFirst({
+            where: {
+              userId: currentPayment.userId,
+              storeId: currentPayment.storeId,
+              idempotencyKey: currentPayment.idempotencyKey,
+              provider: 'COD',
+              status: { in: ['PENDING_COLLECTION', 'COD_COLLECTED'] },
+            },
+          })
+          if (codPayment) {
+            await recordLateRazorpayPayment(tx, currentPayment, providerPaymentId, eventType)
+            return LATE_RAZORPAY_PAYMENT_AFTER_COD
           }
 
           const processedRefunds = await tx.paymentRefund.findMany({
@@ -475,22 +601,22 @@ export const createWebhookProcessor = ({
           return null
         }, { isolationLevel: 'Serializable' })
         if (terminalRejectionReason) {
-          const rejected = await prismaClient.paymentWebhookEvent.updateMany({
-            where: { provider: 'RAZORPAY', providerEventId, status: 'PROCESSING', processingLeaseToken },
-            data: {
-              status: 'REJECTED',
-              rejectionReason: terminalRejectionReason,
-              processingLeaseToken: null,
-              processingStartedAt: null,
-              processedAt: null,
-              failedAt: null,
-              lastError: null,
-            },
+          const rejection = await rejectClaimedWebhookEvent(prismaClient, {
+            providerEventId,
+            processingLeaseToken,
+            reason: terminalRejectionReason,
+            ...(terminalRejectionReason === LATE_RAZORPAY_PAYMENT_AFTER_COD
+              ? {
+                  reconciliationDetails: lateRazorpayReconciliationDetails({
+                    providerOrderId,
+                    providerPaymentId,
+                    amount,
+                    currency,
+                  }),
+                }
+              : {}),
           })
-          if (rejected.count !== 1) {
-            throw new Error('Webhook terminal rejection could not be recorded by the active processing lease')
-          }
-          return { processed: false, rejected: true, rejectionReason: terminalRejectionReason }
+          return rejection
         }
       }
 

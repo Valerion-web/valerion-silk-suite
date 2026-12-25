@@ -54,6 +54,28 @@ are committed in one serializable transaction. The payment is recorded as
 Retries with the same key and identical request return the existing order.
 Reusing a key for another payment method or changed request is rejected.
 
+When a checkout has a Razorpay attempt, COD is allowed only after the backend
+confirms that the saved checkout matches and the provider has no unresolved or
+successful payment. A missing provider Order, incomplete lookup, unknown
+provider state, authorization, or capture keeps COD blocked for reconciliation.
+The Razorpay Order and Payment references are retained if COD wins. Late
+Razorpay authorization or capture events after a COD win are recorded for
+manual review with their provider Order, provider Payment, event ID, amount,
+and currency. These events cannot create another order or deduct inventory
+again. A failed Razorpay attempt without a known provider Order remains
+blocked if receipt reconciliation is empty, unavailable, or ambiguous; support
+must resolve it before another attempt can be started.
+
+`POST /api/payments/razorpay/v2/status` reports the scoped Razorpay/COD
+checkout outcome. It blocks retries when payment state is uncertain and
+returns a new- or same-attempt retry disposition only when backend records and
+provider reconciliation support that decision. Its response is
+`{ "status", "checkoutWinner", "orderId", "retryDisposition" }`. A fully
+refunded attempt without a finalized Order permits a new attempt; a refunded
+payment linked to an Order remains associated with the Razorpay winner and
+blocks retry. The current checkout UI uses the V2 order and verification
+routes; it does not yet call the status route.
+
 The shipment worker continues to require administrator-confirmed package
 measurements. It submits COD orders with Shiprocket's `COD` payment method and
 the validated outstanding order amount as `cod_amount`. Uncertain provider
