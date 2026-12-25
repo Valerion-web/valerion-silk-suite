@@ -113,6 +113,7 @@ const isRecoverableProviderCreationFailure = (payment) => payment.status === 'FA
 
 const providerOrderMatches = (providerOrder, { receipt, amountInPaise, currency }) =>
   typeof providerOrder?.id === 'string'
+  && /^order_[A-Za-z0-9_-]{1,128}$/.test(providerOrder.id)
   && providerOrder.receipt === receipt
   && Number(providerOrder.amount) === amountInPaise
   && providerOrder.currency === currency
@@ -380,24 +381,15 @@ export const createRazorpayOrder = async (req, res, next) => {
         providerOrder = await findRazorpayOrderByReceipt({ receipt, amount: amountInPaise, currency: payment.currency })
       } catch (error) {
         if (['RAZORPAY_RECEIPT_MISMATCH', 'RAZORPAY_RECEIPT_AMBIGUOUS'].includes(error?.code)) return next(paymentConflict(error.message))
+        if (recoverableCreationFailure) {
+          return next(paymentConflict('Razorpay receipt reconciliation failed; keep this attempt blocked for manual review'))
+        }
         return next(sanitizedProviderError(error))
       }
-      if (!providerOrder && recoverableCreationFailure) return next(paymentConflict('The failed payment attempt has no recoverable Razorpay Order; use a new paymentAttemptKey'))
-      if (!providerOrder) return next(paymentConflict('Payment attempt creation is still in progress; retry with the same paymentAttemptKey'))
-      if (recoverableCreationFailure) {
-        const restored = await prisma.payment.updateMany({
-          where: { id: payment.id, status: 'FAILED', providerOrderId: null, providerPaymentId: null, orderId: null },
-          data: { providerOrderId: providerOrder.id, status: 'CREATED' },
-        })
-        if (restored.count !== 1) {
-          const current = await prisma.payment.findUnique({ where: { id: payment.id } })
-          if (current?.providerOrderId !== providerOrder.id) return next(paymentConflict('Payment attempt changed during receipt recovery'))
-          payment = current
-        } else {
-          payment = { ...payment, providerOrderId: providerOrder.id, status: 'CREATED' }
-        }
-        return res.status(200).json(publicPaymentOrder(payment, receipt))
+      if (!providerOrder && recoverableCreationFailure) {
+        return next(paymentConflict('Razorpay Order creation remains unresolved; keep this attempt blocked for manual review'))
       }
+      if (!providerOrder) return next(paymentConflict('Payment attempt creation is still in progress; retry with the same paymentAttemptKey'))
     } else {
       try {
         providerOrder = await createProviderOrder({ amountInPaise, currency: payment.currency, receipt })
@@ -406,11 +398,9 @@ export const createRazorpayOrder = async (req, res, next) => {
           providerOrder = await findRazorpayOrderByReceipt({ receipt, amount: amountInPaise, currency: payment.currency })
         } catch (recoveryError) {
           if (['RAZORPAY_RECEIPT_MISMATCH', 'RAZORPAY_RECEIPT_AMBIGUOUS'].includes(recoveryError?.code)) return next(paymentConflict(recoveryError.message))
-          await prisma.payment.updateMany({ where: { id: payment.id, status: 'CREATED', providerOrderId: null }, data: { status: 'FAILED' } }).catch(() => {})
           return next(sanitizedProviderError(providerError))
         }
         if (!providerOrder) {
-          await prisma.payment.updateMany({ where: { id: payment.id, status: 'CREATED', providerOrderId: null }, data: { status: 'FAILED' } }).catch(() => {})
           return next(sanitizedProviderError(providerError))
         }
       }
@@ -418,6 +408,20 @@ export const createRazorpayOrder = async (req, res, next) => {
 
     if (!providerOrderMatches(providerOrder, { receipt, amountInPaise, currency: payment.currency })) {
       return next(paymentConflict('Razorpay Order does not match this Payment attempt'))
+    }
+    if (recoverableCreationFailure) {
+      const restored = await prisma.payment.updateMany({
+        where: { id: payment.id, status: 'FAILED', providerOrderId: null, providerPaymentId: null, orderId: null },
+        data: { providerOrderId: providerOrder.id, status: 'CREATED' },
+      })
+      if (restored.count !== 1) {
+        const current = await prisma.payment.findUnique({ where: { id: payment.id } })
+        if (current?.providerOrderId !== providerOrder.id) return next(paymentConflict('Payment attempt changed during receipt recovery'))
+        payment = current
+      } else {
+        payment = { ...payment, providerOrderId: providerOrder.id, status: 'CREATED' }
+      }
+      return res.status(200).json(publicPaymentOrder(payment, receipt))
     }
     try {
       payment = await persistProviderOrder(payment, providerOrder)

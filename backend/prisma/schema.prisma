@@ -566,6 +566,7 @@ model PaymentWebhookEvent {
   paymentId           Int?
   status              PaymentWebhookEventStatus @default(RECEIVED)
   rejectionReason     String?
+  reconciliationDetails Json?
   processingLeaseToken String?                  @unique
   receivedAt          DateTime                  @default(now())
   processingStartedAt DateTime?

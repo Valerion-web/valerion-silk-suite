@@ -85,7 +85,7 @@ const makeFakePrisma = ({ payments = [], events = [], refunds = [], shipments = 
 
   const matchesPayment = (payment, where) => {
     if (!payment || (where.provider !== undefined && payment.provider !== where.provider)) return false
-    for (const field of ['id', 'providerOrderId', 'providerPaymentId']) {
+    for (const field of ['id', 'userId', 'storeId', 'idempotencyKey', 'providerOrderId', 'providerPaymentId']) {
       if (where[field] !== undefined && payment[field] !== where[field]) return false
     }
     if (where.status?.in && !where.status.in.includes(payment.status)) return false
@@ -552,6 +552,78 @@ test('partial and pending refunds do not receive terminal capture acknowledgemen
     }))
   }
 })
+
+test('late Razorpay authorization after COD wins is rejected for manual review', async () => withWebhookSecret(async () => {
+  const razorpayPayment = capturedPayment()
+  const codPayment = {
+    id: 8,
+    userId: 11,
+    storeId: 22,
+    provider: 'COD',
+    status: 'PENDING_COLLECTION',
+    idempotencyKey: razorpayPayment.idempotencyKey,
+    paymentAttemptKey: 'cod_checkout-test-key',
+    orderId: 41,
+  }
+  const fakePrisma = makeFakePrisma({ payments: [razorpayPayment, codPayment] })
+  const body = Buffer.from(JSON.stringify(makePayload({ event: 'payment.authorized' })))
+  const response = makeResponse()
+  await makeHandler(fakePrisma)(makeRequest(body, { eventId: 'evt_late_authorization' }), response)
+
+  const event = fakePrisma.state.events.find((entry) => entry.providerEventId === 'evt_late_authorization')
+  assert.equal(response.statusCode, 200)
+  assert.equal(event.status, 'REJECTED')
+  assert.equal(event.rejectionReason, 'LATE_RAZORPAY_PAYMENT_AFTER_COD')
+  assert.equal(razorpayPayment.status, 'AUTHORIZED')
+  assert.equal(razorpayPayment.providerPaymentId, 'pay_test')
+  assert.deepEqual(event.reconciliationDetails, {
+    providerOrderId: 'order_test',
+    providerPaymentId: 'pay_test',
+    amountPaise: 2300,
+    currency: 'INR',
+  })
+  assert.equal(event.providerEventId, 'evt_late_authorization')
+  assert.equal(event.paymentId, razorpayPayment.id)
+  assert.deepEqual(fakePrisma.state.commerceWrites, [])
+  assert.deepEqual(fakePrisma.state.orders, [])
+  assert.deepEqual(fakePrisma.state.shipments, [])
+}))
+
+test('late Razorpay capture after COD wins cannot create a second order or deduct inventory', async () => withWebhookSecret(async () => {
+  const razorpayPayment = capturedPayment()
+  const codPayment = {
+    id: 8,
+    userId: 11,
+    storeId: 22,
+    provider: 'COD',
+    status: 'PENDING_COLLECTION',
+    idempotencyKey: razorpayPayment.idempotencyKey,
+    paymentAttemptKey: 'cod_checkout-test-key',
+    orderId: 41,
+  }
+  const fakePrisma = makeFakePrisma({ payments: [razorpayPayment, codPayment] })
+  const body = Buffer.from(JSON.stringify(makePayload({ event: 'payment.captured' })))
+  const response = makeResponse()
+  await makeHandler(fakePrisma)(makeRequest(body, { eventId: 'evt_late_capture' }), response)
+
+  const event = fakePrisma.state.events.find((entry) => entry.providerEventId === 'evt_late_capture')
+  assert.equal(response.statusCode, 200)
+  assert.equal(event.status, 'REJECTED')
+  assert.equal(event.rejectionReason, 'LATE_RAZORPAY_PAYMENT_AFTER_COD')
+  assert.equal(razorpayPayment.status, 'CAPTURED')
+  assert.equal(razorpayPayment.providerPaymentId, 'pay_test')
+  assert.deepEqual(event.reconciliationDetails, {
+    providerOrderId: 'order_test',
+    providerPaymentId: 'pay_test',
+    amountPaise: 2300,
+    currency: 'INR',
+  })
+  assert.equal(event.providerEventId, 'evt_late_capture')
+  assert.equal(event.paymentId, razorpayPayment.id)
+  assert.deepEqual(fakePrisma.state.commerceWrites, [])
+  assert.deepEqual(fakePrisma.state.orders, [])
+  assert.deepEqual(fakePrisma.state.shipments, [])
+}))
 
 test('invalid capture references, amount, and currency are not terminally acknowledged after full refund', async (t) => {
   for (const [name, overrides] of [
