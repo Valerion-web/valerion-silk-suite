@@ -949,7 +949,8 @@ function CheckoutPage() {
     pincode: "",
     country: "India",
   });
-  const [pay, setPay] = useState("cod");
+  const [pay, setPay] = useState("razorpay");
+  const [codEnabled, setCodEnabled] = useState(false);
   const [placed, setPlaced] = useState(false);
   const [placedOrderId, setPlacedOrderId] = useState<number | null>(null);
   const [placedPaymentMethod, setPlacedPaymentMethod] = useState<"cod" | "razorpay">("cod");
@@ -976,6 +977,27 @@ function CheckoutPage() {
   const checkoutFormRef = useRef<HTMLFormElement>(null);
   const newPaymentAttemptRequestedRef = useRef(false);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    const loadStorefrontConfiguration = async () => {
+      try {
+        const response = await apiFetch("/api/storefront/config", { signal: controller.signal });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || typeof data?.codEnabled !== "boolean") {
+          throw new Error("Store payment configuration could not be loaded.");
+        }
+        setCodEnabled(data.codEnabled);
+      } catch (error) {
+        if (error instanceof Error && error.name === "AbortError") return;
+        setCodEnabled(false);
+        setPay((current) => (current === "cod" ? "razorpay" : current));
+      }
+    };
+
+    void loadStorefrontConfiguration();
+    return () => controller.abort();
+  }, []);
+
   const checkoutItems = lines.map((line) => ({
     slug: line.id,
     size: line.size,
@@ -998,6 +1020,9 @@ function CheckoutPage() {
     razorpayPending &&
     (razorpayPending.orderRequestStarted || razorpayPending.order || razorpayPending.verification),
   );
+  const visiblePaymentMethods = codEnabled
+    ? PAYMENT_METHODS
+    : PAYMENT_METHODS.filter((method) => method.id !== "cod");
 
   useEffect(() => {
     if (!authHydrated) return;
@@ -1531,7 +1556,7 @@ function CheckoutPage() {
                 }
               >
                 <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-                  {PAYMENT_METHODS.map((m) => {
+                  {visiblePaymentMethods.map((m) => {
                     const Icon = m.icon;
                     const active = pay === m.id;
                     const available =

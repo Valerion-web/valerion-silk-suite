@@ -23,6 +23,7 @@ model Store {
   name       String
   slug       String     @unique
   status     String     @default("ACTIVE")
+  codEnabled Boolean   @default(false)
   users      User[]
   brands     Brand[]
   categories Category[]

@@ -83,7 +83,7 @@ test('snapshot checkout treats a legacy Payment linked to an AWAITING_PAYMENT Or
   )))
 })
 
-const makeState = (price = 100, stock = 5) => ({
+const makeState = (price = 100, stock = 5, codEnabled = false) => ({
   nextCartId: 1,
   nextCartItemId: 1,
   nextOrderId: 1,
@@ -94,6 +94,7 @@ const makeState = (price = 100, stock = 5) => ({
   payments: [],
   shipments: [],
   stockHistory: [],
+  store: { id: 22, codEnabled },
   products: [{
     id: 8,
     storeId: 22,
@@ -120,8 +121,8 @@ const makeState = (price = 100, stock = 5) => ({
   }],
 })
 
-const createHarness = (price = 100, stock = 5) => {
-  let state = makeState(price, stock)
+const createHarness = (price = 100, stock = 5, codEnabled = true) => {
+  let state = makeState(price, stock, codEnabled)
   let transactionTail = Promise.resolve()
   let checkoutLockCalls = 0
 
@@ -153,6 +154,9 @@ const createHarness = (price = 100, stock = 5) => {
   }
 
   const makeTransactionClient = () => ({
+    store: {
+      findUnique: async ({ where }) => state.store.id === where.id ? structuredClone(state.store) : null,
+    },
     $queryRaw: async () => {
       checkoutLockCalls += 1
       return []
@@ -388,6 +392,56 @@ test('server quote accepts ₹49,999.99 and rejects ₹50,000 using database pri
   }
 })
 
+test('COD is disabled by default and eligibility reports it unavailable', async () => {
+  activeHarness = createHarness(100, 5, false)
+  assert.equal(activeHarness.state.store.codEnabled, false)
+
+  const { response, nextError } = await invoke(getCodEligibility, makeRequest())
+  assert.equal(nextError, null)
+  assert.equal(response.body.eligible, false)
+  assert.equal(response.body.reason, 'Cash on Delivery is currently unavailable')
+})
+
+test('disabled COD order requests are rejected without mutating checkout records or inventory', async () => {
+  activeHarness = createHarness(100, 5, false)
+  const before = structuredClone(activeHarness.state)
+
+  const { response, nextError } = await invoke(createCodOrder, makeRequest())
+  assert.equal(nextError, null)
+  assert.equal(response.statusCode, 409)
+  assert.equal(response.body.message, 'Cash on Delivery is currently unavailable')
+  assert.deepEqual(activeHarness.state, before)
+})
+
+test('Razorpay order creation remains available in either COD state', async (t) => {
+  for (const codEnabled of [false, true]) {
+    await t.test(`COD ${codEnabled ? 'enabled' : 'disabled'}`, async () => {
+      activeHarness = createHarness(100, 5, codEnabled)
+      activeHarness.state.cart = { id: 1, userId: 11, storeId: 22 }
+      activeHarness.state.cartItems = [{
+        id: 1,
+        cartId: 1,
+        productId: 8,
+        variantId: 18,
+        quantity: 1,
+      }]
+      const response = makeResponse()
+      let nextError = null
+
+      await createRazorpayOrder(
+        makeRazorpayRequest(`razorpay-cod-${codEnabled}`),
+        response,
+        (error) => { nextError = error },
+      )
+
+      assert.equal(nextError, null)
+      assert.equal(response.statusCode, 201)
+      assert.equal(activeHarness.state.store.codEnabled, codEnabled)
+      assert.equal(activeHarness.state.payments[0].provider, 'RAZORPAY')
+    })
+  }
+})
+
 test('rejects a client total bypass and rolls back cart, order, stock, payment, and shipment changes', async () => {
   activeHarness = createHarness(25_000, 2)
   const { response, nextError } = await invoke(createCodOrder, makeRequest({ quantity: 2 }))
@@ -458,6 +512,19 @@ test('same-key replays and concurrent requests create one order, payment, and sh
   const replay = await invoke(createCodOrder, makeRequest())
   assert.equal(replay.response.statusCode, 200)
   assert.equal(activeHarness.state.orders.length, 1)
+})
+
+test('a valid COD replay remains available after COD is disabled and leaves the saved order unchanged', async () => {
+  activeHarness = createHarness(100, 3, true)
+  const created = await invoke(createCodOrder, makeRequest())
+  assert.equal(created.response.statusCode, 201)
+  activeHarness.state.store.codEnabled = false
+  const before = structuredClone(activeHarness.state)
+
+  const replay = await invoke(createCodOrder, makeRequest())
+  assert.equal(replay.response.statusCode, 200)
+  assert.equal(replay.response.body.orderId, created.response.body.orderId)
+  assert.deepEqual(activeHarness.state, before)
 })
 
 test('allows COD after provider reconciliation confirms no Razorpay payment and keeps the Razorpay reference', async () => {
