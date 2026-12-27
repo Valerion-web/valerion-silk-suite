@@ -5,6 +5,13 @@ The storefront sends local cart product slugs and selected size/color options;
 the API resolves them to active products and variants for that store and uses
 database prices and stock. Client-supplied prices and totals are ignored.
 
+COD availability is controlled per store by `Store.codEnabled`, which defaults
+to `false`. The public `GET /api/storefront/config` endpoint returns only the
+selected store's `{ "codEnabled": boolean }` value. Eligibility reports COD as
+unavailable while disabled, and new COD orders are rejected inside the
+serializable checkout transaction. A valid same-key COD replay remains
+available after disabling COD.
+
 ## Check eligibility
 
 `POST /api/checkout/cod/eligibility`

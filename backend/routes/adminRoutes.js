@@ -95,7 +95,10 @@ router.route('/reviews').get(requireCapability('marketing'), getAdminReviews)
 router.patch('/reviews/:id/approve', requireCapability('marketing'), requireConcreteStore, updateAdminReview)
 router.patch('/reviews/:id/reject', requireCapability('marketing'), requireConcreteStore, updateAdminReview)
 router.route('/reviews/:id').delete(requireCapability('marketing'), requireConcreteStore, deleteAdminReview)
-router.route('/settings').get(requireCapability('users'), getAdminSettings).put(requireSuperAdmin, updateAdminSettings)
+router
+  .route("/settings")
+  .get(requireCapability("users"), getAdminSettings)
+  .put(requireSuperAdmin, requireConcreteStore, updateAdminSettings);
 router.put(
   '/orders/:id/shipment/package-confirmation',
   requireCapability('orders'),

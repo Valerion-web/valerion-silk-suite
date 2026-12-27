@@ -1037,13 +1037,24 @@ const findExistingCodPayment = async (tx, req, idempotencyKey, fingerprint) => {
 }
 
 const codEligibilityFor = async (tx, req) => {
+  const store = await tx.store.findUnique({
+    where: { id: req.store.id },
+    select: { codEnabled: true },
+  });
+  if (!store) throw checkoutError("Store not found", 404);
+
   const items = await resolveCodCheckoutItems(tx, req, req.body?.items)
   const cart = { id: null, items }
   const totals = await calculateTotalsForCart(tx, req, cart, req.body?.couponCode)
   const totalCents = codAmountInCents(totals.total)
+  const eligible = store.codEnabled && totalCents < COD_MAX_TOTAL_CENTS;
   return {
-    eligible: totalCents < COD_MAX_TOTAL_CENTS,
-    reason: totalCents < COD_MAX_TOTAL_CENTS ? null : 'COD is available only for orders below ₹50,000',
+    eligible,
+    reason: !store.codEnabled
+      ? "Cash on Delivery is currently unavailable"
+      : totalCents < COD_MAX_TOTAL_CENTS
+        ? null
+        : "COD is available only for orders below ₹50,000",
     subtotal: totals.subtotal,
     discount: totals.discount,
     shipping: totals.shipping,
@@ -1098,6 +1109,15 @@ export const createCodOrder = async (req, res, next) => {
         select: { id: true },
       })
       if (existingOrder) throw checkoutError('This checkout key is already associated with another order', 409)
+
+        const store = await tx.store.findUnique({
+          where: { id: req.store.id },
+          select: { codEnabled: true },
+        });
+        if (!store) throw checkoutError("Store not found", 404);
+        if (!store.codEnabled) {
+          throw checkoutError("Cash on Delivery is currently unavailable", 409);
+        }
 
       const resolvedItems = await resolveCodCheckoutItems(tx, req, items)
       const checkoutCart = { id: null, items: resolvedItems }

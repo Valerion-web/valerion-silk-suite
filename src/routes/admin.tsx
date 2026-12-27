@@ -231,6 +231,7 @@ type SettingsRecord = {
   taxRate?: number;
   freeShippingThreshold?: number;
   maintenanceMode?: boolean;
+  codEnabled?: boolean;
 };
 
 const productSubSections = [
@@ -3863,7 +3864,15 @@ function ReviewsPage() {
 function SettingsPage() {
   const { isParentContext } = useAdminContext();
   const [settings, setSettings] = useState<SettingsRecord | null>(null);
-  const [form, setForm] = useState({ storeName: "", supportEmail: "", currency: "INR", taxRate: "0.18", freeShippingThreshold: "999", maintenanceMode: false });
+  const [form, setForm] = useState({
+    storeName: "",
+    supportEmail: "",
+    currency: "INR",
+    taxRate: "0.18",
+    freeShippingThreshold: "999",
+    maintenanceMode: false,
+    codEnabled: false,
+  });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -3881,6 +3890,7 @@ function SettingsPage() {
           taxRate: data.taxRate != null ? String(data.taxRate) : "0.18",
           freeShippingThreshold: data.freeShippingThreshold != null ? String(data.freeShippingThreshold) : "999",
           maintenanceMode: Boolean(data.maintenanceMode),
+          codEnabled: data.codEnabled === true,
         });
       } catch (err) {
         setError(err instanceof Error ? err.message : "Unable to load settings");
@@ -3903,9 +3913,11 @@ function SettingsPage() {
         taxRate: Number(form.taxRate),
         freeShippingThreshold: Number(form.freeShippingThreshold),
         maintenanceMode: form.maintenanceMode,
+        codEnabled: form.codEnabled,
       };
       const updated = await fetchAdmin("/settings", { method: "PUT", body: JSON.stringify(payload) });
       setSettings(updated);
+      setForm((current) => ({ ...current, codEnabled: updated.codEnabled === true }));
       toast.success("Settings saved", { className: "luxury-toast" });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Unable to save settings", { className: "luxury-toast" });
@@ -3986,6 +3998,41 @@ function SettingsPage() {
           />
           <span className="font-semibold text-[#041E42]">Maintenance mode</span>
         </label>
+        <div className="rounded-2xl border border-slate-200 bg-[#F8FAFC] p-4 md:col-span-2">
+          <p className="text-[11px] uppercase tracking-[0.24em] text-[#D4AF37]">Payment Settings</p>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <p className="font-semibold text-[#041E42]">Enable Cash on Delivery</p>
+              <p className="mt-1 text-sm text-[#4B5563]" aria-live="polite">
+                {isParentContext
+                  ? "Select a store to view its saved COD setting."
+                  : `Saved state: Cash on Delivery is ${settings?.codEnabled ? "enabled" : "disabled"}.`}
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-label="Enable Cash on Delivery"
+              aria-checked={form.codEnabled}
+              disabled={isParentContext || saving}
+              onClick={() =>
+                setForm((current) => ({
+                  ...current,
+                  codEnabled: !current.codEnabled,
+                }))
+              }
+              className={`relative inline-flex h-7 w-12 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                form.codEnabled ? "bg-emerald-600" : "bg-slate-300"
+              }`}
+            >
+              <span
+                className={`inline-block h-5 w-5 rounded-full bg-white transition-transform ${
+                  form.codEnabled ? "translate-x-6" : "translate-x-1"
+                }`}
+              />
+            </button>
+          </div>
+        </div>
         {!isParentContext && <div className="md:col-span-2 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <button
             type="submit"

@@ -1,0 +1,2 @@
+ALTER TABLE "Store"
+ADD COLUMN "codEnabled" BOOLEAN NOT NULL DEFAULT false;

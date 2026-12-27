@@ -17,6 +17,7 @@ import { categoryRouter, brandRouter } from './routes/productRoutes.js'
 import authRoutes from './routes/authRoutes.js'
 import adminRoutes from './routes/adminRoutes.js'
 import customerRoutes from './routes/customerRoutes.js'
+import storefrontRoutes from "./routes/storefrontRoutes.js";
 import razorpayRoutes from './routes/razorpayRoutes.js'
 import razorpayWebhookRoutes from './routes/razorpayWebhookRoutes.js'
 import courierEventsRoutes from './routes/courierEventsRoutes.js'
@@ -45,6 +46,7 @@ app.use('/uploads', express.static(uploadsRoot))
 app.use('/api/integrations/courier-events', courierEventsRoutes)
 app.use('/api', resolveStore)
 app.use('/api', csrfMiddleware)
+app.use("/api/storefront", storefrontRoutes);
 app.use('/api/products', productRoutes)
 app.use('/api/categories', categoryRouter)
 app.use('/api/brands', brandRouter)

@@ -2632,17 +2632,65 @@ export const exportAdminReport = async (req, res, next) => {
 
 export const getAdminSettings = async (req, res, next) => {
   try {
-    res.json(settingsStore)
+    let codEnabled = false;
+    if (req.store) {
+      const store = await prisma.store.findUnique({
+        where: { id: req.store.id },
+        select: { codEnabled: true },
+      });
+      if (!store) {
+        const error = new Error("Store not found");
+        error.statusCode = 404;
+        throw error;
+      }
+      codEnabled = store.codEnabled;
+    }
+    res.json({ ...settingsStore, codEnabled });
   } catch (error) {
-    next(error)
+    next(error);
   }
 }
 
 export const updateAdminSettings = async (req, res, next) => {
   try {
-    settingsStore = { ...settingsStore, ...req.body }
-    res.json(settingsStore)
+    const body = req.body || {};
+    if (Object.hasOwn(body, "codEnabled") && typeof body.codEnabled !== "boolean") {
+      const error = new Error("codEnabled must be a boolean");
+      error.statusCode = 400;
+      throw error;
+    }
+    if (!req.store) {
+      const error = new Error("A concrete store context is required");
+      error.statusCode = 409;
+      throw error;
+    }
+
+    let codEnabled;
+    if (Object.hasOwn(body, "codEnabled")) {
+      const store = await prisma.store.update({
+        where: { id: req.store.id },
+        data: { codEnabled: body.codEnabled },
+        select: { codEnabled: true },
+      });
+      codEnabled = store.codEnabled;
+    } else {
+      const store = await prisma.store.findUnique({
+        where: { id: req.store.id },
+        select: { codEnabled: true },
+      });
+      if (!store) {
+        const error = new Error("Store not found");
+        error.statusCode = 404;
+        throw error;
+      }
+      codEnabled = store.codEnabled;
+    }
+
+    const legacySettings = { ...body };
+    delete legacySettings.codEnabled;
+    settingsStore = { ...settingsStore, ...legacySettings };
+    res.json({ ...settingsStore, codEnabled });
   } catch (error) {
-    next(error)
+    next(error);
   }
 }
