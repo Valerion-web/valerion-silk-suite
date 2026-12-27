@@ -17,8 +17,46 @@ const makePayload = ({
   paymentId = 'pay_test',
   amount = 2300,
   currency = 'INR',
+  amountPaid,
+  amountDue,
+  orderStatus = 'paid',
+  includePayment = true,
+  paymentOrderId = orderId,
+  paymentStatus = 'captured',
+  paymentCaptured = true,
+  paymentAmount = amount,
+  paymentCurrency = currency,
 } = {}) => event === 'order.paid'
-  ? { event, payload: { order: { entity: { id: orderId } } } }
+  ? {
+      event,
+      payload: {
+        order: {
+          entity: {
+            id: orderId,
+            amount,
+            amount_paid: amountPaid === undefined ? amount : amountPaid,
+            amount_due: amountDue === undefined ? 0 : amountDue,
+            currency,
+            status: orderStatus,
+          },
+        },
+        ...(includePayment
+          ? {
+              payment: {
+                entity: {
+                  ...(paymentId === null ? {} : { id: paymentId }),
+                  entity: 'payment',
+                  amount: paymentAmount,
+                  currency: paymentCurrency,
+                  status: paymentStatus,
+                  order_id: paymentOrderId,
+                  captured: paymentCaptured,
+                },
+              },
+            }
+          : {}),
+      },
+    }
   : { event, payload: { payment: { entity: { id: paymentId, order_id: orderId, amount, currency } } } }
 
 const makeRefundPayload = ({
@@ -73,6 +111,7 @@ const makeFakePrisma = ({ payments = [], events = [], refunds = [], shipments = 
     nextEventId: events.reduce((highest, event) => Math.max(highest, event.id), 0) + 1,
     nextRefundId: 1,
     commerceWrites: [],
+    inventoryWrites: [],
     orders: [],
     shipments: shipments.map((shipment) => ({
       submissionState: 'NOT_SUBMITTED',
@@ -209,6 +248,7 @@ const makeFakePrisma = ({ payments = [], events = [], refunds = [], shipments = 
           state.payments = snapshot.payments
           state.events = snapshot.events
           state.commerceWrites = snapshot.commerceWrites
+          state.inventoryWrites = snapshot.inventoryWrites
           state.orders = snapshot.orders
           state.shipments = snapshot.shipments
           state.refunds = snapshot.refunds
@@ -243,6 +283,7 @@ const makeProcessor = (fakePrisma) => createWebhookProcessor({
   lockCheckout: async () => {},
   finalizeOrder: async (_tx, request) => {
     fakePrisma.state.commerceWrites.push('order')
+    fakePrisma.state.inventoryWrites.push('deduct')
     const order = { id: fakePrisma.state.orders.length + 1 }
     fakePrisma.state.orders.push({ ...order, idempotencyKey: request.body.idempotencyKey })
     return { order, created: true }
@@ -286,10 +327,28 @@ const capturedPayment = (overrides = {}) => ({
   ...overrides,
 })
 
+const orderPaidDetails = (overrides = {}) => ({
+  eventType: 'order.paid',
+  providerOrderId: 'order_test',
+  providerPaymentId: 'pay_test',
+  orderAmount: 2300,
+  orderAmountPaid: 2300,
+  orderAmountDue: 0,
+  orderCurrency: 'INR',
+  orderStatus: 'paid',
+  orderPaymentOrderId: 'order_test',
+  orderPaymentStatus: 'captured',
+  orderPaymentCaptured: true,
+  orderPaymentAmount: 2300,
+  orderPaymentCurrency: 'INR',
+  ...overrides,
+})
+
 test('valid signature is accepted', async () => withWebhookSecret(async () => {
+  const fakePrisma = makeFakePrisma({ payments: [capturedPayment()] })
   const body = Buffer.from(JSON.stringify(makePayload()))
   const response = makeResponse()
-  await makeHandler(makeFakePrisma())(makeRequest(body), response)
+  await makeHandler(fakePrisma)(makeRequest(body), response)
   assert.equal(response.statusCode, 200)
   assert.deepEqual(response.body, { received: true })
 }))
@@ -337,7 +396,7 @@ test('missing event ID is rejected', async () => withWebhookSecret(async () => {
 }))
 
 test('valid event ID is accepted and recorded', async () => withWebhookSecret(async () => {
-  const fakePrisma = makeFakePrisma()
+  const fakePrisma = makeFakePrisma({ payments: [capturedPayment()] })
   const body = Buffer.from(JSON.stringify(makePayload()))
   const response = makeResponse()
   await makeHandler(fakePrisma)(makeRequest(body, { eventId: 'evt_valid' }), response)
@@ -347,17 +406,17 @@ test('valid event ID is accepted and recorded', async () => withWebhookSecret(as
 }))
 
 test('duplicate event creates only one event row', async () => {
-  const fakePrisma = makeFakePrisma()
+  const fakePrisma = makeFakePrisma({ payments: [capturedPayment()] })
   const processor = createWebhookProcessor({ prismaClient: fakePrisma, clock: () => new Date('2026-09-16T12:00:00.000Z') })
-  await processor.receive({ providerEventId: 'evt_duplicate', eventType: 'payment.authorized', providerOrderId: 'order_test' })
-  await processor.receive({ providerEventId: 'evt_duplicate', eventType: 'payment.authorized', providerOrderId: 'order_test' })
+  await processor.receive({ providerEventId: 'evt_duplicate', eventType: 'payment.authorized', providerOrderId: 'order_test', providerPaymentId: 'pay_test', amount: 2300, currency: 'INR' })
+  await processor.receive({ providerEventId: 'evt_duplicate', eventType: 'payment.authorized', providerOrderId: 'order_test', providerPaymentId: 'pay_test', amount: 2300, currency: 'INR' })
   assert.equal(fakePrisma.state.events.length, 1)
 })
 
 test('concurrent duplicate delivery creates one event row', async () => {
-  const fakePrisma = makeFakePrisma()
+  const fakePrisma = makeFakePrisma({ payments: [capturedPayment()] })
   const processor = createWebhookProcessor({ prismaClient: fakePrisma, clock: () => new Date('2026-09-16T12:00:00.000Z') })
-  await Promise.all(Array.from({ length: 10 }, () => processor.receive({ providerEventId: 'evt_concurrent', eventType: 'payment.authorized', providerOrderId: 'order_test' })))
+  await Promise.all(Array.from({ length: 10 }, () => processor.receive({ providerEventId: 'evt_concurrent', eventType: 'payment.authorized', providerOrderId: 'order_test', providerPaymentId: 'pay_test', amount: 2300, currency: 'INR' })))
   assert.equal(fakePrisma.state.events.length, 1)
 })
 
@@ -373,17 +432,23 @@ test('local Payment resolves by provider payment reference as fallback', async (
   assert.equal(fakePrisma.state.events[0].paymentId, 8)
 })
 
-test('unknown provider object is recorded without creating a Payment', async () => {
+test('unknown provider object is rejected without creating a Payment', async () => {
   const fakePrisma = makeFakePrisma()
-  await createWebhookProcessor({ prismaClient: fakePrisma }).receive({ providerEventId: 'evt_unknown', eventType: 'payment.failed', providerOrderId: 'order_unknown' })
+  await assert.rejects(
+    createWebhookProcessor({ prismaClient: fakePrisma }).receive({ providerEventId: 'evt_unknown', eventType: 'payment.failed', providerOrderId: 'order_unknown' }),
+  )
   assert.equal(fakePrisma.state.events[0].paymentId, null)
+  assert.equal(fakePrisma.state.events[0].status, 'FAILED')
   assert.equal(fakePrisma.state.payments.length, 0)
 })
 
 test('cross-provider object is not associated', async () => {
   const fakePrisma = makeFakePrisma({ payments: [{ id: 9, provider: 'OTHER', providerOrderId: 'order_other', providerPaymentId: 'pay_other' }] })
-  await createWebhookProcessor({ prismaClient: fakePrisma }).receive({ providerEventId: 'evt_cross_provider', eventType: 'payment.failed', providerOrderId: 'order_other', providerPaymentId: 'pay_other' })
+  await assert.rejects(
+    createWebhookProcessor({ prismaClient: fakePrisma }).receive({ providerEventId: 'evt_cross_provider', eventType: 'payment.failed', providerOrderId: 'order_other', providerPaymentId: 'pay_other' }),
+  )
   assert.equal(fakePrisma.state.events[0].paymentId, null)
+  assert.equal(fakePrisma.state.events[0].status, 'FAILED')
 })
 
 test('PROCESSED event is not processed again', async () => {
@@ -424,8 +489,18 @@ test('fresh PROCESSING event is not processed again', async () => {
 
 test('stale PROCESSING event can be reclaimed', async () => {
   const now = new Date('2026-09-16T12:00:00.000Z')
-  const fakePrisma = makeFakePrisma({ events: [{ id: 1, provider: 'RAZORPAY', providerEventId: 'evt_stale', eventType: 'payment.authorized', paymentId: null, status: 'PROCESSING', processingStartedAt: new Date(now.getTime() - WEBHOOK_PROCESSING_LEASE_MS - 1) }] })
-  const result = await createWebhookProcessor({ prismaClient: fakePrisma, clock: () => now }).receive({ providerEventId: 'evt_stale', eventType: 'payment.authorized' })
+  const fakePrisma = makeFakePrisma({
+    payments: [capturedPayment()],
+    events: [{ id: 1, provider: 'RAZORPAY', providerEventId: 'evt_stale', eventType: 'payment.authorized', paymentId: 7, status: 'PROCESSING', processingStartedAt: new Date(now.getTime() - WEBHOOK_PROCESSING_LEASE_MS - 1) }],
+  })
+  const result = await createWebhookProcessor({ prismaClient: fakePrisma, clock: () => now }).receive({
+    providerEventId: 'evt_stale',
+    eventType: 'payment.authorized',
+    providerOrderId: 'order_test',
+    providerPaymentId: 'pay_test',
+    amount: 2300,
+    currency: 'INR',
+  })
   assert.equal(result.processed, true)
   assert.equal(fakePrisma.state.events[0].status, 'PROCESSED')
 })
@@ -433,7 +508,7 @@ test('stale PROCESSING event can be reclaimed', async () => {
 test('reclaimed lease prevents the original worker from completing', async () => {
   const staleAt = new Date('2026-09-16T12:00:00.000Z')
   const freshAt = new Date(staleAt.getTime() + WEBHOOK_PROCESSING_LEASE_MS + 1)
-  const fakePrisma = makeFakePrisma()
+  const fakePrisma = makeFakePrisma({ payments: [capturedPayment()] })
   let releaseWorkerA
   let workerAClaimed
   const workerAClaimedPromise = new Promise((resolve) => { workerAClaimed = resolve })
@@ -448,10 +523,24 @@ test('reclaimed lease prevents the original worker from completing', async () =>
   })
   const workerB = createWebhookProcessor({ prismaClient: fakePrisma, clock: () => freshAt })
 
-  const workerAResultPromise = workerA.receive({ providerEventId: 'evt_lease_race', eventType: 'payment.authorized' })
+  const workerAResultPromise = workerA.receive({
+    providerEventId: 'evt_lease_race',
+    eventType: 'payment.authorized',
+    providerOrderId: 'order_test',
+    providerPaymentId: 'pay_test',
+    amount: 2300,
+    currency: 'INR',
+  })
   await workerAClaimedPromise
   const leaseTokenA = fakePrisma.state.events[0].processingLeaseToken
-  const workerBResult = await workerB.receive({ providerEventId: 'evt_lease_race', eventType: 'payment.authorized' })
+  const workerBResult = await workerB.receive({
+    providerEventId: 'evt_lease_race',
+    eventType: 'payment.authorized',
+    providerOrderId: 'order_test',
+    providerPaymentId: 'pay_test',
+    amount: 2300,
+    currency: 'INR',
+  })
   const leaseTokenB = fakePrisma.state.events[0].processingLeaseToken
   releaseWorkerA()
   const workerAResult = await workerAResultPromise
@@ -463,13 +552,346 @@ test('reclaimed lease prevents the original worker from completing', async () =>
   assert.equal(fakePrisma.state.events[0].processingLeaseToken, leaseTokenB)
 })
 
-test('authorization webhook does not change Payment or commerce state', async () => {
-  const fakePrisma = makeFakePrisma({ payments: [{ id: 10, provider: 'RAZORPAY', providerOrderId: 'order_test', providerPaymentId: 'pay_test', status: 'CREATED' }] })
-  await createWebhookProcessor({ prismaClient: fakePrisma }).receive({ providerEventId: 'evt_observation_only', eventType: 'payment.authorized', providerOrderId: 'order_test', providerPaymentId: 'pay_test' })
+test('authorization webhook updates matching Payment without creating commerce state', async () => {
+  const fakePrisma = makeFakePrisma({ payments: [capturedPayment()] })
+  await createWebhookProcessor({ prismaClient: fakePrisma }).receive({
+    providerEventId: 'evt_authorized',
+    eventType: 'payment.authorized',
+    providerOrderId: 'order_test',
+    providerPaymentId: 'pay_test',
+    amount: 2300,
+    currency: 'INR',
+  })
   assert.equal(fakePrisma.state.commerceWrites.length, 0)
-  assert.equal(fakePrisma.state.payments[0].status, 'CREATED')
+  assert.equal(fakePrisma.state.payments[0].status, 'AUTHORIZED')
+  assert.equal(fakePrisma.state.payments[0].providerPaymentId, 'pay_test')
   assert.equal(fakePrisma.state.events[0].status, 'PROCESSED')
 })
+
+test('unmatched authorization webhook is marked failed and not silently processed', async () => withWebhookSecret(async () => {
+  const fakePrisma = makeFakePrisma()
+  const body = Buffer.from(JSON.stringify(makePayload({ event: 'payment.authorized' })))
+  const response = makeResponse()
+
+  await makeHandler(fakePrisma)(makeRequest(body, { eventId: 'evt_unmatched_authorized' }), response)
+
+  assert.equal(response.statusCode, 400)
+  assert.equal(fakePrisma.state.events[0].status, 'FAILED')
+  assert.equal(fakePrisma.state.events[0].paymentId, null)
+}))
+
+test('payment failed webhook moves CREATED Payment to FAILED without commerce side effects', async () => withWebhookSecret(async () => {
+  const fakePrisma = makeFakePrisma({ payments: [capturedPayment()] })
+  const body = Buffer.from(JSON.stringify(makePayload({ event: 'payment.failed' })))
+  const response = makeResponse()
+
+  await makeHandler(fakePrisma)(makeRequest(body, { eventId: 'evt_failed' }), response)
+
+  assert.equal(response.statusCode, 200)
+  assert.equal(fakePrisma.state.payments[0].status, 'FAILED')
+  assert.equal(fakePrisma.state.payments[0].providerPaymentId, 'pay_test')
+  assert.equal(fakePrisma.state.events[0].status, 'PROCESSED')
+  assert.equal(fakePrisma.state.orders.length, 0)
+  assert.equal(fakePrisma.state.shipments.length, 0)
+}))
+
+test('payment failed webhook cannot regress authorized, captured, or refunded Payment', async (t) => {
+  for (const status of ['AUTHORIZED', 'CAPTURED', 'REFUNDED']) {
+    await t.test(status, async () => withWebhookSecret(async () => {
+      const fakePrisma = makeFakePrisma({
+        payments: [capturedPayment({ status, providerPaymentId: 'pay_test', orderId: status === 'REFUNDED' ? 1 : null })],
+      })
+      const body = Buffer.from(JSON.stringify(makePayload({ event: 'payment.failed' })))
+      const response = makeResponse()
+
+      await makeHandler(fakePrisma)(makeRequest(body, { eventId: `evt_failed_${status}` }), response)
+
+      assert.equal(response.statusCode, 200)
+      assert.equal(fakePrisma.state.payments[0].status, status)
+      assert.equal(fakePrisma.state.events[0].status, 'PROCESSED')
+    }))
+  }
+})
+
+test('payment failed after COD wins cannot modify COD winner or create commerce side effects', async () => withWebhookSecret(async () => {
+  const razorpayPayment = capturedPayment()
+  const codPayment = {
+    id: 8,
+    userId: 11,
+    storeId: 22,
+    provider: 'COD',
+    status: 'PENDING_COLLECTION',
+    idempotencyKey: razorpayPayment.idempotencyKey,
+    paymentAttemptKey: 'cod_checkout-test-key',
+    orderId: 41,
+  }
+  const fakePrisma = makeFakePrisma({ payments: [razorpayPayment, codPayment] })
+  const body = Buffer.from(JSON.stringify(makePayload({ event: 'payment.failed' })))
+  const response = makeResponse()
+
+  await makeHandler(fakePrisma)(makeRequest(body, { eventId: 'evt_failed_after_cod' }), response)
+
+  assert.equal(response.statusCode, 200)
+  assert.equal(codPayment.status, 'PENDING_COLLECTION')
+  assert.equal(codPayment.orderId, 41)
+  assert.equal(fakePrisma.state.orders.length, 0)
+  assert.equal(fakePrisma.state.inventoryWrites.length, 0)
+  assert.equal(fakePrisma.state.shipments.length, 0)
+  assert.equal(fakePrisma.state.events[0].status, 'PROCESSED')
+}))
+
+test('order paid webhook creates and captures an otherwise unresolved matching Payment once', async () => withWebhookSecret(async () => {
+  const fakePrisma = makeFakePrisma({ payments: [capturedPayment()] })
+  const body = Buffer.from(JSON.stringify(makePayload({ event: 'order.paid' })))
+  const handler = makeHandler(fakePrisma)
+  const firstResponse = makeResponse()
+  await handler(makeRequest(body, { eventId: 'evt_order_paid' }), firstResponse)
+
+  assert.equal(firstResponse.statusCode, 200)
+  assert.equal(fakePrisma.state.payments[0].status, 'CAPTURED')
+  assert.equal(fakePrisma.state.payments[0].orderId, 1)
+  assert.equal(fakePrisma.state.payments[0].providerPaymentId, 'pay_test')
+  assert.equal(fakePrisma.state.orders.length, 1)
+  assert.equal(fakePrisma.state.shipments.length, 1)
+  assert.equal(fakePrisma.state.events[0].providerEventId, 'evt_order_paid')
+
+  const duplicateResponse = makeResponse()
+  await handler(makeRequest(body, { eventId: 'evt_order_paid' }), duplicateResponse)
+  assert.equal(duplicateResponse.statusCode, 200)
+  assert.equal(fakePrisma.state.orders.length, 1)
+  assert.equal(fakePrisma.state.shipments.length, 1)
+}))
+
+test('order paid rejects partial, mismatched, or missing provider evidence', async (t) => {
+  for (const [name, overrides, expectedFailureReason] of [
+    ['partial payment', { amountPaid: 2299 }],
+    ['amount mismatch', { amount: 2299 }],
+    ['currency mismatch', { currency: 'USD' }],
+    ['non-zero amount due', { amountDue: 1 }],
+    ['order status is not paid', { orderStatus: 'created' }],
+    ['missing payment entity', { includePayment: false }, 'MISSING_PAYMENT_ENTITY'],
+    ['missing payment ID', { paymentId: '' }, 'MISSING_PAYMENT_ID'],
+    ['mismatched payment order ID', { paymentOrderId: 'order_other' }],
+    ['payment status is not captured', { paymentStatus: 'authorized' }],
+    ['payment is not captured', { paymentCaptured: false }],
+    ['payment amount mismatch', { paymentAmount: 2299 }],
+    ['payment currency mismatch', { paymentCurrency: 'USD' }],
+  ]) {
+    await t.test(name, async () => withWebhookSecret(async () => {
+      const fakePrisma = makeFakePrisma({ payments: [capturedPayment()] })
+      const body = Buffer.from(JSON.stringify(makePayload({ event: 'order.paid', ...overrides })))
+      const response = makeResponse()
+
+      await makeHandler(fakePrisma)(makeRequest(body, { eventId: `evt_${name}` }), response)
+
+      assert.equal(response.statusCode, 400)
+      assert.equal(fakePrisma.state.payments[0].status, 'CREATED')
+      assert.equal(fakePrisma.state.payments[0].providerPaymentId, null)
+      assert.equal(fakePrisma.state.orders.length, 0)
+      assert.equal(fakePrisma.state.inventoryWrites.length, 0)
+      assert.equal(fakePrisma.state.shipments.length, 0)
+      assert.equal(fakePrisma.state.events.length, 1)
+      assert.equal(fakePrisma.state.events[0].status, 'FAILED')
+      assert.equal(fakePrisma.state.events[0].providerEventId, `evt_${name}`)
+      assert.equal(fakePrisma.state.events[0].eventType, 'order.paid')
+      assert.equal(fakePrisma.state.events[0].paymentId, expectedFailureReason ? null : 7)
+      if (expectedFailureReason) {
+        assert.equal(fakePrisma.state.events[0].lastError, expectedFailureReason)
+        assert.deepEqual(fakePrisma.state.events[0].reconciliationDetails, {
+          providerOrderId: 'order_test',
+          providerPaymentId: null,
+          validationFailureReason: expectedFailureReason,
+        })
+      }
+    }))
+  }
+
+  await t.test('missing required order fields', async () => withWebhookSecret(async () => {
+    const fakePrisma = makeFakePrisma({ payments: [capturedPayment()] })
+    const body = Buffer.from(JSON.stringify({
+      event: 'order.paid',
+      payload: { order: { entity: { id: 'order_test' } } },
+    }))
+    const response = makeResponse()
+
+    await makeHandler(fakePrisma)(makeRequest(body, { eventId: 'evt_order_paid_missing_evidence' }), response)
+
+    assert.equal(response.statusCode, 400)
+    assert.equal(fakePrisma.state.orders.length, 0)
+    assert.equal(fakePrisma.state.shipments.length, 0)
+    assert.equal(fakePrisma.state.events[0].status, 'FAILED')
+    assert.equal(fakePrisma.state.events[0].eventType, 'order.paid')
+    assert.equal(fakePrisma.state.events[0].paymentId, null)
+  }))
+})
+
+test('malformed signed order.paid audit is idempotent without a local Payment', async () => withWebhookSecret(async () => {
+  const fakePrisma = makeFakePrisma()
+  const body = Buffer.from(JSON.stringify(makePayload({
+    event: 'order.paid',
+    includePayment: false,
+  })))
+  const handler = makeHandler(fakePrisma)
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const response = makeResponse()
+    await handler(makeRequest(body, { eventId: 'evt_malformed_order_paid' }), response)
+    assert.equal(response.statusCode, 400)
+  }
+
+  assert.equal(fakePrisma.state.events.length, 1)
+  assert.equal(fakePrisma.state.events[0].providerEventId, 'evt_malformed_order_paid')
+  assert.equal(fakePrisma.state.events[0].eventType, 'order.paid')
+  assert.equal(fakePrisma.state.events[0].paymentId, null)
+  assert.equal(fakePrisma.state.events[0].status, 'FAILED')
+  assert.equal(fakePrisma.state.events[0].lastError, 'MISSING_PAYMENT_ENTITY')
+  assert.deepEqual(fakePrisma.state.events[0].reconciliationDetails, {
+    providerOrderId: 'order_test',
+    providerPaymentId: null,
+    validationFailureReason: 'MISSING_PAYMENT_ENTITY',
+  })
+  assert.equal(fakePrisma.state.payments.length, 0)
+  assert.equal(fakePrisma.state.orders.length, 0)
+  assert.equal(fakePrisma.state.inventoryWrites.length, 0)
+  assert.equal(fakePrisma.state.shipments.length, 0)
+}))
+
+test('order paid rejects a Payment ID that conflicts with local provider evidence', async (t) => {
+  await t.test('existing provider Payment ID differs', async () => withWebhookSecret(async () => {
+    const localPayment = capturedPayment({ providerPaymentId: 'pay_existing' })
+    const fakePrisma = makeFakePrisma({ payments: [localPayment] })
+    const body = Buffer.from(JSON.stringify(makePayload({ event: 'order.paid' })))
+    const response = makeResponse()
+
+    await makeHandler(fakePrisma)(makeRequest(body, { eventId: 'evt_order_paid_payment_id_conflict' }), response)
+
+    assert.equal(response.statusCode, 400)
+    assert.equal(localPayment.status, 'CREATED')
+    assert.equal(localPayment.providerPaymentId, 'pay_existing')
+    assert.equal(fakePrisma.state.orders.length, 0)
+    assert.equal(fakePrisma.state.inventoryWrites.length, 0)
+    assert.equal(fakePrisma.state.shipments.length, 0)
+    assert.deepEqual(fakePrisma.state.events[0].reconciliationDetails, {
+      providerOrderId: 'order_test',
+      providerPaymentId: 'pay_test',
+      validationFailureReason: 'INVALID_ORDER_PAID_EVIDENCE',
+    })
+  }))
+
+  await t.test('provider Payment ID belongs to a different local Payment', async () => withWebhookSecret(async () => {
+    const localPayment = capturedPayment()
+    const otherPayment = capturedPayment({
+      id: 8,
+      providerOrderId: 'order_other',
+      providerPaymentId: 'pay_test',
+    })
+    const fakePrisma = makeFakePrisma({ payments: [localPayment, otherPayment] })
+    const body = Buffer.from(JSON.stringify(makePayload({ event: 'order.paid' })))
+    const response = makeResponse()
+
+    await makeHandler(fakePrisma)(makeRequest(body, { eventId: 'evt_order_paid_ambiguous_payment_id' }), response)
+
+    assert.equal(response.statusCode, 400)
+    assert.equal(localPayment.status, 'CREATED')
+    assert.equal(localPayment.providerPaymentId, null)
+    assert.equal(fakePrisma.state.orders.length, 0)
+    assert.equal(fakePrisma.state.inventoryWrites.length, 0)
+    assert.equal(fakePrisma.state.shipments.length, 0)
+    assert.equal(fakePrisma.state.events[0].providerEventId, 'evt_order_paid_ambiguous_payment_id')
+    assert.equal(fakePrisma.state.events[0].reconciliationDetails.providerPaymentId, 'pay_test')
+  }))
+})
+
+test('capture after order paid preserves one Order and shipment and fills provider payment ID', async () => withWebhookSecret(async () => {
+  const fakePrisma = makeFakePrisma({ payments: [capturedPayment()] })
+  const processor = makeProcessor(fakePrisma)
+
+  await processor.receive({
+    providerEventId: 'evt_order_paid_first',
+    ...orderPaidDetails(),
+  })
+  await processor.receive({
+    providerEventId: 'evt_capture_after_order_paid',
+    eventType: 'payment.captured',
+    providerOrderId: 'order_test',
+    providerPaymentId: 'pay_test',
+    amount: 2300,
+    currency: 'INR',
+  })
+
+  assert.equal(fakePrisma.state.payments[0].status, 'CAPTURED')
+  assert.equal(fakePrisma.state.payments[0].providerPaymentId, 'pay_test')
+  assert.equal(fakePrisma.state.orders.length, 1)
+  assert.equal(fakePrisma.state.shipments.length, 1)
+}))
+
+test('distinct order paid event IDs for one provider order produce one Order, inventory deduction, and shipment', async () => withWebhookSecret(async () => {
+  const fakePrisma = makeFakePrisma({ payments: [capturedPayment()] })
+  const processor = makeProcessor(fakePrisma)
+  const details = orderPaidDetails()
+
+  await processor.receive({ providerEventId: 'evt_order_paid_a', ...details })
+  await processor.receive({ providerEventId: 'evt_order_paid_b', ...details })
+
+  assert.equal(fakePrisma.state.orders.length, 1)
+  assert.equal(fakePrisma.state.inventoryWrites.length, 1)
+  assert.equal(fakePrisma.state.shipments.length, 1)
+}))
+
+test('order paid after COD wins is rejected without creating or fulfilling another Order', async () => withWebhookSecret(async () => {
+  const razorpayPayment = capturedPayment()
+  const codPayment = {
+    id: 8,
+    userId: 11,
+    storeId: 22,
+    provider: 'COD',
+    status: 'PENDING_COLLECTION',
+    idempotencyKey: razorpayPayment.idempotencyKey,
+    paymentAttemptKey: 'cod_checkout-test-key',
+    orderId: 41,
+  }
+  const fakePrisma = makeFakePrisma({ payments: [razorpayPayment, codPayment] })
+  const body = Buffer.from(JSON.stringify(makePayload({ event: 'order.paid' })))
+  const response = makeResponse()
+
+  await makeHandler(fakePrisma)(makeRequest(body, { eventId: 'evt_late_order_paid' }), response)
+
+  const event = fakePrisma.state.events.find((entry) => entry.providerEventId === 'evt_late_order_paid')
+  assert.equal(response.statusCode, 200)
+  assert.equal(event.status, 'REJECTED')
+  assert.equal(event.rejectionReason, 'LATE_RAZORPAY_PAYMENT_AFTER_COD')
+  assert.equal(razorpayPayment.status, 'CAPTURED')
+  assert.equal(fakePrisma.state.orders.length, 0)
+  assert.equal(fakePrisma.state.shipments.length, 0)
+  assert.deepEqual(fakePrisma.state.commerceWrites, [])
+}))
+
+test('order paid cannot reopen a refunded local Payment', async () => withWebhookSecret(async () => {
+  const refundedPayment = capturedPayment({
+    status: 'REFUNDED',
+    providerPaymentId: 'pay_test',
+    orderId: 44,
+  })
+  const fakePrisma = makeFakePrisma({ payments: [refundedPayment] })
+  const response = makeResponse()
+  const body = Buffer.from(JSON.stringify(makePayload({ event: 'order.paid' })))
+
+  await makeHandler(fakePrisma)(makeRequest(body, { eventId: 'evt_order_paid_after_refund' }), response)
+
+  assert.equal(response.statusCode, 400)
+  assert.equal(refundedPayment.status, 'REFUNDED')
+  assert.equal(refundedPayment.orderId, 44)
+  assert.equal(refundedPayment.providerPaymentId, 'pay_test')
+  assert.equal(fakePrisma.state.events[0].providerEventId, 'evt_order_paid_after_refund')
+  assert.deepEqual(fakePrisma.state.events[0].reconciliationDetails, {
+    providerOrderId: 'order_test',
+    providerPaymentId: 'pay_test',
+    validationFailureReason: 'INVALID_ORDER_PAID_EVIDENCE',
+  })
+  assert.equal(fakePrisma.state.orders.length, 0)
+  assert.equal(fakePrisma.state.inventoryWrites.length, 0)
+  assert.equal(fakePrisma.state.shipments.length, 0)
+}))
 
 test('signed captured webhook validates and captures the matching Payment once', async () => withWebhookSecret(async () => {
   const fakePrisma = makeFakePrisma({ payments: [capturedPayment()] })
@@ -552,6 +974,50 @@ test('partial and pending refunds do not receive terminal capture acknowledgemen
     }))
   }
 })
+
+test('late authorization after refund is durably superseded without reopening Payment', async () => withWebhookSecret(async () => {
+  const refundedPayment = capturedPayment({
+    status: 'REFUNDED',
+    providerPaymentId: null,
+    orderId: 44,
+  })
+  const fakePrisma = makeFakePrisma({ payments: [refundedPayment] })
+  const body = Buffer.from(JSON.stringify(makePayload({ event: 'payment.authorized' })))
+  const response = makeResponse()
+
+  await makeHandler(fakePrisma)(makeRequest(body, { eventId: 'evt_authorized_after_refund' }), response)
+
+  const event = fakePrisma.state.events.find((entry) => entry.providerEventId === 'evt_authorized_after_refund')
+  assert.equal(response.statusCode, 200)
+  assert.equal(event.status, 'REJECTED')
+  assert.equal(event.rejectionReason, 'REFUND_PRECEDED_AUTHORIZATION')
+  assert.equal(refundedPayment.status, 'REFUNDED')
+  assert.equal(refundedPayment.providerPaymentId, 'pay_test')
+  assert.equal(refundedPayment.orderId, 44)
+  assert.deepEqual(fakePrisma.state.orders, [])
+  assert.equal(fakePrisma.state.shipments.length, 0)
+}))
+
+test('authorization after refund with a conflicting provider Payment ID is rejected, not silently superseded', async () => withWebhookSecret(async () => {
+  const refundedPayment = capturedPayment({
+    status: 'REFUNDED',
+    providerPaymentId: 'pay_other',
+    orderId: 44,
+  })
+  const fakePrisma = makeFakePrisma({ payments: [refundedPayment] })
+  const body = Buffer.from(JSON.stringify(makePayload({
+    event: 'payment.authorized',
+    paymentId: 'pay_test',
+  })))
+  const response = makeResponse()
+
+  await makeHandler(fakePrisma)(makeRequest(body, { eventId: 'evt_authorized_conflict_after_refund' }), response)
+
+  assert.equal(response.statusCode, 400)
+  assert.equal(fakePrisma.state.events[0].status, 'FAILED')
+  assert.equal(refundedPayment.status, 'REFUNDED')
+  assert.equal(refundedPayment.providerPaymentId, 'pay_other')
+}))
 
 test('late Razorpay authorization after COD wins is rejected for manual review', async () => withWebhookSecret(async () => {
   const razorpayPayment = capturedPayment()
