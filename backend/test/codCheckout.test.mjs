@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import { mock, test } from 'node:test'
 
 let activeHarness
 let failShipmentQueue = false
+let providerPaymentsForCod = []
+let providerLookupError = null
+let providerLookupCalls = 0
 
 const prismaFacade = {
   $transaction: (callback) => activeHarness.transaction(callback),
   payment: {
     findMany: (args) => activeHarness.paymentFindMany(args),
+    findUnique: (args) => activeHarness.paymentFindUnique(args),
+    updateMany: (args) => activeHarness.paymentUpdateMany(args),
   },
 }
 
@@ -27,12 +33,30 @@ mock.module(new URL('../services/shipmentQueue.js', import.meta.url).href, {
     }),
   },
 })
+mock.module(new URL('../services/razorpayService.js', import.meta.url).href, {
+  namedExports: {
+    fetchRazorpayOrderPayments: async () => {
+      providerLookupCalls += 1
+      if (providerLookupError) throw providerLookupError
+      return providerPaymentsForCod
+    },
+    createRazorpayOrder: async ({ amountInPaise, currency, receipt }) => ({
+      id: 'order_concurrent',
+      amount: amountInPaise,
+      currency,
+      receipt,
+    }),
+    findRazorpayOrderByReceipt: async () => null,
+    verifyRazorpaySignature: () => true,
+  },
+})
 
 const {
   assertNoUnresolvedCheckoutPayment,
   createCodOrder,
   getCodEligibility,
 } = await import('../controllers/customerCommerceController.js')
+const { createRazorpayOrder } = await import('../controllers/razorpayController.js')
 
 test('snapshot checkout treats a legacy Payment linked to an AWAITING_PAYMENT Order as unresolved', async () => {
   let whereClause
@@ -111,6 +135,22 @@ const createHarness = (price = 100, stock = 5) => {
       variant: variantForItem(item),
     })),
   })
+  const paymentMatches = (payment, where = {}) => {
+    if (!payment) return false
+    for (const field of ['id', 'userId', 'storeId', 'provider', 'idempotencyKey', 'paymentAttemptKey', 'orderId']) {
+      if (where[field] !== undefined && payment[field] !== where[field]) return false
+    }
+    if (where.id?.not !== undefined && payment.id === where.id.not) return false
+    if (where.id?.notIn?.includes(payment.id)) return false
+    if (where.status !== undefined) {
+      const statusMatches = Array.isArray(where.status.in)
+        ? where.status.in.includes(payment.status)
+        : payment.status === where.status
+      if (!statusMatches) return false
+    }
+    if (where.OR && !where.OR.some((condition) => paymentMatches(payment, condition))) return false
+    return true
+  }
 
   const makeTransactionClient = () => ({
     $queryRaw: async () => {
@@ -191,23 +231,20 @@ const createHarness = (price = 100, stock = 5) => {
     },
     stockHistory: { create: async ({ data }) => state.stockHistory.push(data) },
     payment: {
-      findFirst: async ({ where }) => state.payments.find((payment) => (
-        payment.userId === where.userId
-        && payment.storeId === where.storeId
-        && (where.id?.not === undefined || payment.id !== where.id.not)
-        && where.OR.some((condition) => (
-          payment.provider === condition.provider
-          && (typeof condition.status === 'string'
-            ? payment.status === condition.status
-            : condition.status.in.includes(payment.status))
-          && (condition.orderId === undefined || payment.orderId === condition.orderId)
-        ))
-      )) ?? null,
-      findMany: async ({ where }) => state.payments.filter((payment) => (
-        payment.userId === where.userId
-        && payment.storeId === where.storeId
-        && payment.idempotencyKey === where.idempotencyKey
-      )),
+      findFirst: async ({ where }) => state.payments.find((payment) => paymentMatches(payment, where)) ?? null,
+      findUnique: async ({ where }) => {
+        const key = where?.userId_storeId_paymentAttemptKey
+        return state.payments.find((payment) => payment.userId === key.userId
+          && payment.storeId === key.storeId
+          && payment.paymentAttemptKey === key.paymentAttemptKey) ?? null
+      },
+      findMany: async ({ where }) => state.payments.filter((payment) => paymentMatches(payment, where)),
+      updateMany: async ({ where, data }) => {
+        const payment = state.payments.find((candidate) => paymentMatches(candidate, where))
+        if (!payment) return { count: 0 }
+        Object.assign(payment, data)
+        return { count: 1 }
+      },
       create: async ({ data }) => {
         if (state.payments.some((payment) => payment.paymentAttemptKey === data.paymentAttemptKey)) {
           throw Object.assign(new Error('Unique payment attempt conflict'), { code: 'P2002' })
@@ -243,11 +280,19 @@ const createHarness = (price = 100, stock = 5) => {
       transactionTail = current.catch(() => {})
       return current
     },
-    paymentFindMany: ({ where }) => state.payments.filter((payment) => (
-      payment.userId === where.userId
-      && payment.storeId === where.storeId
-      && payment.idempotencyKey === where.idempotencyKey
-    )),
+    paymentFindMany: ({ where }) => state.payments.filter((payment) => paymentMatches(payment, where)),
+    paymentFindUnique: ({ where }) => {
+      const key = where?.userId_storeId_paymentAttemptKey
+      return state.payments.find((payment) => payment.userId === key.userId
+        && payment.storeId === key.storeId
+        && payment.paymentAttemptKey === key.paymentAttemptKey) ?? null
+    },
+    paymentUpdateMany: ({ where, data }) => {
+      const payment = state.payments.find((candidate) => paymentMatches(candidate, where))
+      if (!payment) return { count: 0 }
+      Object.assign(payment, data)
+      return { count: 1 }
+    },
     get state() {
       return state
     },
@@ -283,6 +328,19 @@ const makeRequest = ({ idempotencyKey = 'cod-test-key', quantity = 1 } = {}) => 
   get: () => null,
 })
 
+const makeRazorpayCheckoutSnapshot = (idempotencyKey) => ({
+  version: 1,
+  total: 600,
+  currency: 'INR',
+  items: [{ productId: 8, variantId: 18, quantity: 1 }],
+  shippingAddress: JSON.stringify(shippingAddress),
+  billingAddress: JSON.stringify(shippingAddress),
+  coupon: null,
+  requestContextFingerprint: crypto.createHash('sha256')
+    .update(JSON.stringify({ userId: 11, storeId: 22, idempotencyKey }))
+    .digest('hex'),
+})
+
 const makeResponse = () => ({
   statusCode: 200,
   body: null,
@@ -293,6 +351,18 @@ const makeResponse = () => ({
   json(body) {
     this.body = body
     return this
+  },
+})
+
+const makeRazorpayRequest = (idempotencyKey = 'cod-test-key') => ({
+  user: { id: 11 },
+  store: { id: 22 },
+  body: {
+    idempotencyKey,
+    paymentAttemptKey: 'razorpay-concurrent-attempt',
+    expectedCart: [{ productId: 8, variantId: 18, quantity: 1 }],
+    shippingAddress: structuredClone(shippingAddress),
+    billingAddress: structuredClone(shippingAddress),
   },
 })
 
@@ -388,6 +458,118 @@ test('same-key replays and concurrent requests create one order, payment, and sh
   const replay = await invoke(createCodOrder, makeRequest())
   assert.equal(replay.response.statusCode, 200)
   assert.equal(activeHarness.state.orders.length, 1)
+})
+
+test('allows COD after provider reconciliation confirms no Razorpay payment and keeps the Razorpay reference', async () => {
+  activeHarness = createHarness(100, 3)
+  providerPaymentsForCod = []
+  providerLookupError = null
+  providerLookupCalls = 0
+  const razorpayPayment = {
+    id: 44,
+    userId: 11,
+    storeId: 22,
+    provider: 'RAZORPAY',
+    status: 'CREATED',
+    amount: 600,
+    currency: 'INR',
+    providerOrderId: 'order_existing',
+    providerPaymentId: null,
+    idempotencyKey: 'cod-test-key',
+    paymentAttemptKey: 'razorpay-existing-attempt',
+    orderId: null,
+    checkoutSnapshot: makeRazorpayCheckoutSnapshot('cod-test-key'),
+  }
+  activeHarness.state.payments.push(razorpayPayment)
+
+  const { response, nextError } = await invoke(createCodOrder, makeRequest())
+
+  assert.equal(nextError, null)
+  assert.equal(response.statusCode, 201, response.body?.message)
+  assert.equal(providerLookupCalls, 1)
+  assert.equal(activeHarness.state.payments.length, 2)
+  assert.equal(activeHarness.state.payments[0].providerOrderId, 'order_existing')
+  assert.equal(activeHarness.state.payments[0].status, 'CREATED')
+  assert.equal(activeHarness.state.payments[1].provider, 'COD')
+  assert.equal(activeHarness.state.orders.length, 1)
+  assert.equal(activeHarness.state.products[0].variants[0].quantityOnHand, 2)
+
+  const replay = await invoke(createCodOrder, makeRequest())
+  assert.equal(replay.response.statusCode, 200)
+  assert.equal(providerLookupCalls, 1)
+  assert.equal(activeHarness.state.orders.length, 1)
+  assert.equal(activeHarness.state.products[0].variants[0].quantityOnHand, 2)
+})
+
+test('blocks COD for interrupted Razorpay creation, authorization, capture, or unknown provider state', async (t) => {
+  const cases = [
+    { name: 'interrupted order creation', providerOrderId: null, status: 'CREATED' },
+    { name: 'known authorization', providerOrderId: 'order_existing', status: 'AUTHORIZED' },
+    { name: 'known capture', providerOrderId: 'order_existing', status: 'CAPTURED' },
+    {
+      name: 'provider authorization not yet saved locally',
+      providerOrderId: 'order_existing',
+      status: 'CREATED',
+      providerPayments: [{
+        id: 'pay_pending',
+        orderId: 'order_existing',
+        amount: 600,
+        currency: 'INR',
+        status: 'authorized',
+      }],
+    },
+  ]
+  for (const item of cases) {
+    await t.test(item.name, async () => {
+      activeHarness = createHarness(100, 3)
+      providerPaymentsForCod = item.providerPayments ?? []
+      providerLookupError = null
+      activeHarness.state.payments.push({
+        id: 44,
+        userId: 11,
+        storeId: 22,
+        provider: 'RAZORPAY',
+        status: item.status,
+        amount: 600,
+        currency: 'INR',
+        providerOrderId: item.providerOrderId,
+        providerPaymentId: null,
+        idempotencyKey: 'cod-test-key',
+        paymentAttemptKey: 'razorpay-existing-attempt',
+        orderId: null,
+      })
+
+      const { response, nextError } = await invoke(createCodOrder, makeRequest())
+
+      assert.equal(nextError, null)
+      assert.equal(response.statusCode, 409)
+      assert.equal(activeHarness.state.orders.length, 0)
+      assert.equal(activeHarness.state.payments.length, 1)
+      assert.equal(activeHarness.state.products[0].variants[0].quantityOnHand, 3)
+    })
+  }
+})
+
+test('serializes concurrent COD and Razorpay attempts so at most one checkout wins', async () => {
+  activeHarness = createHarness(100, 3)
+  providerPaymentsForCod = []
+  providerLookupError = null
+  const codResultPromise = invoke(createCodOrder, makeRequest())
+  const response = makeResponse()
+  let razorpayError = null
+  const razorpayResultPromise = createRazorpayOrder(makeRazorpayRequest(), response, (error) => {
+    razorpayError = error
+  })
+
+  const [codResult] = await Promise.all([codResultPromise, razorpayResultPromise])
+  const codWon = codResult.response.statusCode === 201
+  const razorpayWon = response.statusCode === 201
+  assert.notEqual(codWon, razorpayWon)
+  assert.equal(codResult.nextError, null)
+  assert.equal(razorpayError?.statusCode === 409 || response.statusCode === 201, true)
+  assert.equal(activeHarness.state.orders.length, codWon ? 1 : 0)
+  assert.equal(activeHarness.state.products[0].variants[0].quantityOnHand, codWon ? 2 : 3)
+  assert.equal(activeHarness.state.payments.length, 1)
 })
 
 test('rejects reusing a COD idempotency key with changed cart data', async () => {

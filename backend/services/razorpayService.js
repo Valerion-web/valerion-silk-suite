@@ -2,6 +2,8 @@ import crypto from 'node:crypto'
 import Razorpay from 'razorpay'
 
 const PAYMENT_CURRENCY = 'INR'
+const RAZORPAY_PAYMENT_PAGE_SIZE = 100
+const RAZORPAY_PAYMENT_MAX_PAGES = 100
 
 const getWebhookSecret = () => process.env.RAZORPAY_WEBHOOK_SECRET?.trim() || null
 
@@ -53,6 +55,61 @@ export const findRazorpayOrderByReceipt = async ({ receipt, amount, currency = P
     throw Object.assign(new Error('Razorpay Order does not match this Payment attempt'), { code: 'RAZORPAY_RECEIPT_MISMATCH' })
   }
   return order
+}
+
+export const fetchRazorpayOrderPayments = async ({ orderId } = {}) => {
+  const { keyId, keySecret } = getRazorpayConfig()
+  if (!keyId || !keySecret) {
+    throw Object.assign(new Error('Razorpay server configuration is unavailable'), { code: 'RAZORPAY_CONFIG_MISSING' })
+  }
+  if (typeof orderId !== 'string' || !/^order_[A-Za-z0-9_-]{1,128}$/.test(orderId)) {
+    throw Object.assign(new Error('Invalid Razorpay Order identifier'), { code: 'RAZORPAY_INVALID_PARAMETERS' })
+  }
+
+  const razorpay = new Razorpay({ key_id: keyId, key_secret: keySecret })
+  const payments = []
+  const seenPaymentIds = new Set()
+  let skip = 0
+  for (let page = 0; page < RAZORPAY_PAYMENT_MAX_PAGES; page += 1) {
+    const collection = await razorpay.api.get({
+      url: `/orders/${orderId}/payments`,
+      data: { count: RAZORPAY_PAYMENT_PAGE_SIZE, skip },
+    })
+    if (!Number.isSafeInteger(collection?.count)
+      || collection.count < 0
+      || collection.count > RAZORPAY_PAYMENT_PAGE_SIZE
+      || !Array.isArray(collection.items)
+      || collection.count !== collection.items.length) {
+      throw Object.assign(new Error('Razorpay payment lookup returned an incomplete result'), { code: 'RAZORPAY_PAYMENT_LOOKUP_INCOMPLETE' })
+    }
+
+    for (const payment of collection.items) {
+      if (typeof payment?.id !== 'string'
+        || !/^pay_[A-Za-z0-9_-]{1,128}$/.test(payment.id)
+        || seenPaymentIds.has(payment.id)
+        || payment.order_id !== orderId
+        || !Number.isSafeInteger(payment.amount)
+        || payment.amount < 1
+        || typeof payment.currency !== 'string'
+        || !/^[A-Z]{3}$/.test(payment.currency)
+        || !['created', 'authorized', 'captured', 'refunded', 'failed', 'cancelled'].includes(payment.status)) {
+        throw Object.assign(new Error('Razorpay payment lookup returned an unknown or inconsistent result'), { code: 'RAZORPAY_PAYMENT_LOOKUP_UNKNOWN' })
+      }
+      seenPaymentIds.add(payment.id)
+      payments.push({
+        id: payment.id,
+        orderId: payment.order_id,
+        amount: payment.amount,
+        currency: payment.currency,
+        status: payment.status,
+      })
+    }
+
+    if (collection.items.length < RAZORPAY_PAYMENT_PAGE_SIZE) return payments
+    skip += collection.items.length
+  }
+
+  throw Object.assign(new Error('Razorpay payment lookup exceeded the safe pagination limit'), { code: 'RAZORPAY_PAYMENT_LOOKUP_INCOMPLETE' })
 }
 
 export const verifyRazorpayWebhookSignature = ({ rawBody, signature } = {}) => {

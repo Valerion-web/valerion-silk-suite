@@ -25,6 +25,11 @@ let finalizedOrderCreated = true
 let signatureVerificationCalls = 0
 let queueFailuresRemaining = 0
 let providerOrderCalls = 0
+let providerOrderCreationFailure = false
+let requestedReceipt = null
+let receiptLookupResult = null
+let receiptLookupError = null
+let receiptLookupCalls = 0
 let checkoutLockCalls = 0
 let transactionTail = Promise.resolve()
 
@@ -235,7 +240,10 @@ mock.module(new URL('../controllers/customerCommerceController.js', import.meta.
         && ((payment.provider === 'COD' && payment.status === 'PENDING_COLLECTION')
           || (payment.provider === 'RAZORPAY'
             && payment.orderId == null
-            && ['CREATED', 'AUTHORIZED', 'CAPTURED'].includes(payment.status)))
+            && (['CREATED', 'AUTHORIZED', 'CAPTURED'].includes(payment.status)
+              || (payment.status === 'FAILED'
+                && payment.providerOrderId == null
+                && payment.providerPaymentId == null))))
       ))
       if (unresolved) throw Object.assign(new Error('A previous payment attempt is unresolved'), { statusCode: 409 })
     },
@@ -281,9 +289,16 @@ mock.module(new URL('../services/razorpayService.js', import.meta.url).href, {
   namedExports: {
     createRazorpayOrder: async ({ amountInPaise, currency, receipt }) => {
       providerOrderCalls += 1
+      requestedReceipt = receipt
+      if (providerOrderCreationFailure) throw new Error('provider response was interrupted')
       return { id: 'order_created', amount: amountInPaise, currency, receipt }
     },
-    findRazorpayOrderByReceipt: async () => null,
+    findRazorpayOrderByReceipt: async () => {
+      receiptLookupCalls += 1
+      if (receiptLookupError) throw receiptLookupError
+      return receiptLookupResult
+    },
+    fetchRazorpayOrderPayments: async () => [],
     verifyRazorpaySignature: () => {
       signatureVerificationCalls += 1
       return signatureValid
@@ -453,8 +468,174 @@ const prepare = ({ failQueue = false, queueFailures = 0, orderCreation = false }
   finalizedOrderCreated = true
   signatureVerificationCalls = 0
   providerOrderCalls = 0
+  providerOrderCreationFailure = false
+  requestedReceipt = null
+  receiptLookupResult = null
+  receiptLookupError = null
+  receiptLookupCalls = 0
   checkoutLockCalls = 0
 }
+
+test('recovers interrupted Razorpay order creation by the same payment attempt and receipt', async () => {
+  prepare({ orderCreation: true })
+  providerOrderCreationFailure = true
+  const first = await invokeOrder()
+
+  assert.equal(first.nextError?.statusCode, 502)
+  assert.equal(activeState.payment.status, 'CREATED')
+  assert.equal(activeState.payment.providerOrderId, null)
+  assert.equal(providerOrderCalls, 1)
+
+  providerOrderCreationFailure = false
+  receiptLookupResult = {
+    id: 'order_recovered',
+    receipt: requestedReceipt,
+    amount: 2300,
+    currency: 'INR',
+  }
+  const retry = await invokeOrder()
+  assert.equal(retry.nextError, null)
+  assert.equal(retry.response.statusCode, 200)
+  assert.equal(retry.response.body.razorpayOrderId, 'order_recovered')
+  assert.equal(activeState.payment.providerOrderId, 'order_recovered')
+  assert.equal(providerOrderCalls, 1)
+  assert.equal(receiptLookupCalls, 2)
+})
+
+test('receipt lookup absence and ambiguity keep the existing CREATED payment blocked', async (t) => {
+  await t.test('absent receipt', async () => {
+    prepare({ orderCreation: true })
+    providerOrderCreationFailure = true
+    await invokeOrder()
+    const retry = await invokeOrder()
+    assert.equal(retry.nextError?.statusCode, 409)
+    assert.equal(activeState.payment.status, 'CREATED')
+    assert.equal(activeState.payment.providerOrderId, null)
+    assert.equal(providerOrderCalls, 1)
+  })
+
+  await t.test('multiple receipt matches', async () => {
+    prepare({ orderCreation: true })
+    providerOrderCreationFailure = true
+    await invokeOrder()
+    receiptLookupError = Object.assign(new Error('multiple receipt matches'), {
+      code: 'RAZORPAY_RECEIPT_AMBIGUOUS',
+    })
+    const retry = await invokeOrder()
+    assert.equal(retry.nextError?.statusCode, 409)
+    assert.match(retry.nextError.message, /multiple receipt matches/)
+    assert.equal(activeState.payment.status, 'CREATED')
+    assert.equal(activeState.payment.providerOrderId, null)
+    assert.equal(providerOrderCalls, 1)
+  })
+})
+
+test('a FAILED attempt without a provider Order stays blocked when receipt reconciliation is inconclusive', async (t) => {
+  const cases = [
+    {
+      name: 'empty receipt result',
+      error: null,
+    },
+    {
+      name: 'receipt lookup failure',
+      error: new Error('receipt lookup unavailable'),
+    },
+    {
+      name: 'ambiguous receipt result',
+      error: Object.assign(new Error('multiple receipt matches'), {
+        code: 'RAZORPAY_RECEIPT_AMBIGUOUS',
+      }),
+    },
+  ]
+
+  for (const { name, error } of cases) {
+    await t.test(name, async () => {
+      prepare({ orderCreation: true })
+      providerOrderCreationFailure = true
+      await invokeOrder()
+      activeState.payment.status = 'FAILED'
+      receiptLookupError = error
+
+      const retry = await invokeOrder()
+      assert.equal(
+        retry.nextError?.statusCode,
+        409,
+        retry.nextError?.message,
+      )
+      assert.match(retry.nextError.message, /blocked for manual review|reconciliation failed|multiple receipt matches/)
+      assert.equal(activeState.payment.status, 'FAILED')
+      assert.equal(activeState.payment.providerOrderId, null)
+      assert.equal(providerOrderCalls, 1)
+
+      const newAttemptRequest = makeRazorpayOrderRequest()
+      newAttemptRequest.body.paymentAttemptKey = 'razorpay-follow-up-attempt'
+      const newAttempt = await invokeOrder(newAttemptRequest)
+      assert.equal(newAttempt.nextError?.statusCode, 409)
+      assert.match(newAttempt.nextError.message, /previous payment attempt is unresolved/)
+      assert.equal(activeState.payment.status, 'FAILED')
+      assert.equal(activeState.payment.providerOrderId, null)
+      assert.equal(providerOrderCalls, 1)
+    })
+  }
+})
+
+test('recovers a FAILED payment when the existing receipt identifies its provider Order', async () => {
+  prepare({ orderCreation: true })
+  providerOrderCreationFailure = true
+  await invokeOrder()
+  activeState.payment.status = 'FAILED'
+  receiptLookupResult = {
+    id: 'order_recovered_failed',
+    receipt: requestedReceipt,
+    amount: 2300,
+    currency: 'INR',
+  }
+
+  const retry = await invokeOrder()
+
+  assert.equal(retry.nextError, null)
+  assert.equal(retry.response.statusCode, 200)
+  assert.equal(retry.response.body.razorpayOrderId, 'order_recovered_failed')
+  assert.equal(activeState.payment.status, 'CREATED')
+  assert.equal(activeState.payment.providerOrderId, 'order_recovered_failed')
+  assert.equal(providerOrderCalls, 1)
+})
+
+test('rejects a receipt match that does not match the payment before attaching its provider order ID', async () => {
+  prepare({ orderCreation: true })
+  providerOrderCreationFailure = true
+  await invokeOrder()
+  receiptLookupResult = {
+    id: 'order_wrong',
+    receipt: 'haston_test_receipt',
+    amount: 1,
+    currency: 'INR',
+  }
+
+  const retry = await invokeOrder()
+
+  assert.equal(retry.nextError?.statusCode, 409)
+  assert.equal(activeState.payment.providerOrderId, null)
+  assert.equal(activeState.payment.status, 'CREATED')
+})
+
+test('rejects a malformed provider order ID before attaching it to an existing payment', async () => {
+  prepare({ orderCreation: true })
+  providerOrderCreationFailure = true
+  await invokeOrder()
+  receiptLookupResult = {
+    id: 'not-an-order-id',
+    receipt: requestedReceipt,
+    amount: 2300,
+    currency: 'INR',
+  }
+
+  const retry = await invokeOrder()
+
+  assert.equal(retry.nextError?.statusCode, 409)
+  assert.equal(activeState.payment.providerOrderId, null)
+  assert.equal(activeState.payment.status, 'CREATED')
+})
 
 test('does not create a Razorpay payment attempt for a COD-reserved checkout key', async () => {
   prepare()
@@ -587,39 +768,53 @@ test('replays an identical Razorpay request without creating another payment ord
   assert.equal(providerOrderCalls, 1)
 })
 
-test('allows a new Razorpay attempt after a terminal or finalized prior payment', async (t) => {
-  for (const [name, previousPayment] of [
-    ['terminal failure', {
+test('blocks a new attempt after ambiguous failure but allows another checkout after finalization', async (t) => {
+  await t.test('failed attempt with no known provider Order remains unresolved', async () => {
+    prepare({ orderCreation: true })
+    activeState.payment = {
+      ...initialPayment(),
       status: 'FAILED',
       orderId: null,
       providerOrderId: null,
       providerPaymentId: null,
-    }],
-    ['completed order', {
+      paymentAttemptKey: 'previous-attempt',
+      idempotencyKey: 'previous-checkout',
+    }
+    const request = makeRazorpayOrderRequest()
+    request.body.idempotencyKey = 'previous-checkout'
+    request.body.paymentAttemptKey = 'new-attempt'
+
+    const { response, nextError } = await invokeOrder(request)
+
+    assert.equal(nextError?.statusCode, 409)
+    assert.match(nextError.message, /previous payment attempt is unresolved/)
+    assert.equal(response.statusCode, 200)
+    assert.equal(activeState.payment.paymentAttemptKey, 'previous-attempt')
+    assert.equal(providerOrderCalls, 0)
+  })
+
+  await t.test('completed order', async () => {
+    prepare({ orderCreation: true })
+    activeState.payment = {
+      ...initialPayment(),
       status: 'AUTHORIZED',
       orderId: 44,
       providerOrderId: 'order_completed',
       providerPaymentId: 'pay_completed',
-    }],
-  ]) {
-    await t.test(name, async () => {
-      prepare({ orderCreation: true })
-      activeState.payment = {
-        ...initialPayment(),
-        ...previousPayment,
-        paymentAttemptKey: 'previous-attempt',
-        idempotencyKey: 'previous-checkout',
-      }
-      const request = makeRazorpayOrderRequest()
-      request.body.idempotencyKey = name === 'terminal failure' ? 'previous-checkout' : 'new-checkout'
-      request.body.paymentAttemptKey = 'new-attempt'
-      const { response, nextError } = await invokeOrder(request)
-      assert.equal(nextError, null)
-      assert.equal(response.statusCode, 201)
-      assert.equal(activeState.payment.paymentAttemptKey, 'new-attempt')
-      assert.equal(providerOrderCalls, 1)
-    })
-  }
+      paymentAttemptKey: 'previous-attempt',
+      idempotencyKey: 'previous-checkout',
+    }
+    const request = makeRazorpayOrderRequest()
+    request.body.idempotencyKey = 'new-checkout'
+    request.body.paymentAttemptKey = 'new-attempt'
+
+    const { response, nextError } = await invokeOrder(request)
+
+    assert.equal(nextError, null)
+    assert.equal(response.statusCode, 201)
+    assert.equal(activeState.payment.paymentAttemptKey, 'new-attempt')
+    assert.equal(providerOrderCalls, 1)
+  })
 })
 
 test('payment lookup mock enforces COD user and store filters', async (t) => {

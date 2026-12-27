@@ -3,6 +3,7 @@ import prisma from '../lib/prisma.js'
 import { createOrderTrackingHandler } from '../services/customerOrderTracking.js'
 import { queueShipment } from '../services/shipmentQueue.js'
 import { normalizeCheckoutAddress } from '../services/checkoutAddress.js'
+import { fetchRazorpayOrderPayments } from '../services/razorpayService.js'
 
 const productInclude = {
   category: true,
@@ -852,6 +853,8 @@ const orderRequestFingerprintMatches = (order, req) => {
 const idempotencyConflictError = () => Object.assign(new Error('Idempotency key was reused for a different order request'), { statusCode: 409 })
 
 const COD_MAX_TOTAL_CENTS = 5_000_000
+const COD_RAZORPAY_UNRESOLVED_MESSAGE = 'A previous Razorpay payment is unresolved or requires review. COD cannot proceed until its status is confirmed.'
+const COD_RAZORPAY_UNVERIFIED_MESSAGE = 'The previous Razorpay payment could not be verified. COD cannot proceed until its status is confirmed.'
 
 const codRequestFingerprint = ({ items, shippingAddress, billingAddress, couponCode }) => {
   const normalizedItems = items.map((item) => ({
@@ -886,15 +889,17 @@ export const lockCustomerCheckout = async (tx, req) => {
   await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${req.user.id} FOR UPDATE`
 }
 
-export const assertNoUnresolvedCheckoutPayment = async (tx, req, exceptPaymentId = null) => {
+export const assertNoUnresolvedCheckoutPayment = async (tx, req, exceptPaymentId = null, reconciledPaymentIds = []) => {
+  const excludedPaymentIds = [...new Set([exceptPaymentId, ...reconciledPaymentIds].filter(Number.isSafeInteger))]
   const payment = await tx.payment.findFirst({
     where: {
       userId: req.user.id,
       storeId: req.store.id,
-      ...(exceptPaymentId === null ? {} : { id: { not: exceptPaymentId } }),
+      ...(excludedPaymentIds.length ? { id: { notIn: excludedPaymentIds } } : {}),
       OR: [
         { provider: 'COD', status: 'PENDING_COLLECTION' },
         { provider: 'RAZORPAY', orderId: null, status: { in: ['CREATED', 'AUTHORIZED', 'CAPTURED'] } },
+        { provider: 'RAZORPAY', orderId: null, providerOrderId: null, providerPaymentId: null, status: 'FAILED' },
         {
           provider: 'RAZORPAY',
           status: { in: ['CREATED', 'AUTHORIZED', 'CAPTURED'] },
@@ -909,13 +914,117 @@ export const assertNoUnresolvedCheckoutPayment = async (tx, req, exceptPaymentId
   }
 }
 
+const snapshotAddressMatches = (snapshotAddress, requestAddress) => {
+  let parsedAddress = snapshotAddress
+  if (typeof snapshotAddress === 'string') {
+    try {
+      parsedAddress = JSON.parse(snapshotAddress)
+    } catch {
+      return false
+    }
+  }
+  return JSON.stringify(canonicalizeFingerprintValue(parsedAddress))
+    === JSON.stringify(canonicalizeFingerprintValue(requestAddress))
+}
+
+const codRequestMatchesRazorpaySnapshot = (payment, req, items, totals, shippingAddress, billingAddress) => {
+  const snapshot = payment.checkoutSnapshot
+  if (snapshot?.version !== 1
+    || snapshot.currency !== payment.currency
+    || !Array.isArray(snapshot.items)
+    || !snapshot.requestContextFingerprint
+    || snapshot.requestContextFingerprint !== fingerprintFor({
+      userId: req.user.id,
+      storeId: req.store.id,
+      idempotencyKey: req.body.idempotencyKey,
+    })
+    || !snapshotAddressMatches(snapshot.shippingAddress, shippingAddress)
+    || !snapshotAddressMatches(snapshot.billingAddress, billingAddress)
+    || normalizeCouponCode(snapshot.coupon?.code) !== normalizeCouponCode(req.body?.couponCode)
+    || codAmountInCents(snapshot.total) !== codAmountInCents(totals.total)
+    || codAmountInCents(payment.amount) !== codAmountInCents(totals.total)) {
+    return false
+  }
+  const snapshotItems = snapshot.items.map((item) => ({
+    productId: Number(item.productId),
+    variantId: item.variantId == null ? null : Number(item.variantId),
+    quantity: Number(item.quantity),
+  })).sort((left, right) => left.productId - right.productId
+    || (left.variantId ?? 0) - (right.variantId ?? 0)
+    || left.quantity - right.quantity)
+  const codItems = items.map((item) => ({
+    productId: item.productId,
+    variantId: item.variantId ?? null,
+    quantity: item.quantity,
+  })).sort((left, right) => left.productId - right.productId
+    || (left.variantId ?? 0) - (right.variantId ?? 0)
+    || left.quantity - right.quantity)
+  return JSON.stringify(snapshotItems) === JSON.stringify(codItems)
+}
+
+const reconcileRazorpayPaymentsForCod = async (tx, req, idempotencyKey, { items, totals, shippingAddress, billingAddress }) => {
+  const payments = await tx.payment.findMany({
+    where: {
+      userId: req.user.id,
+      storeId: req.store.id,
+      idempotencyKey,
+      provider: 'RAZORPAY',
+    },
+    select: {
+      id: true,
+      status: true,
+      amount: true,
+      currency: true,
+      providerOrderId: true,
+      providerPaymentId: true,
+      checkoutSnapshot: true,
+    },
+  })
+
+  const reconciledPaymentIds = []
+  for (const payment of payments) {
+    if (['AUTHORIZED', 'CAPTURED', 'REFUNDED'].includes(payment.status)
+      || payment.providerPaymentId
+      || !payment.providerOrderId) {
+      throw checkoutError(COD_RAZORPAY_UNRESOLVED_MESSAGE, 409)
+    }
+    if (!codRequestMatchesRazorpaySnapshot(payment, req, items, totals, shippingAddress, billingAddress)) {
+      throw checkoutError('The COD request does not match the saved Razorpay checkout; continue the original checkout or resolve it manually', 409)
+    }
+    const amountInPaise = Math.round(Number(payment.amount) * 100)
+    if (!Number.isSafeInteger(amountInPaise) || amountInPaise < 1 || payment.currency !== 'INR') {
+      throw checkoutError(COD_RAZORPAY_UNVERIFIED_MESSAGE, 409)
+    }
+
+    let providerPayments
+    try {
+      providerPayments = await fetchRazorpayOrderPayments({ orderId: payment.providerOrderId })
+    } catch {
+      throw checkoutError(COD_RAZORPAY_UNVERIFIED_MESSAGE, 409)
+    }
+    const allPaymentsAreTerminalFailures = Array.isArray(providerPayments)
+      && providerPayments.every((providerPayment) => (
+        providerPayment.orderId === payment.providerOrderId
+        && providerPayment.amount === amountInPaise
+        && providerPayment.currency === payment.currency
+        && ['failed', 'cancelled'].includes(providerPayment.status)
+      ))
+    if (!allPaymentsAreTerminalFailures) {
+      throw checkoutError(COD_RAZORPAY_UNRESOLVED_MESSAGE, 409)
+    }
+    reconciledPaymentIds.push(payment.id)
+  }
+  return reconciledPaymentIds
+}
+
 const findExistingCodPayment = async (tx, req, idempotencyKey, fingerprint) => {
   const payments = await tx.payment.findMany({
     where: { userId: req.user.id, storeId: req.store.id, idempotencyKey },
     include: { order: { select: { id: true } } },
   })
-  if (payments.length > 1) throw checkoutError('This checkout key is already associated with another payment', 409)
-  const payment = payments[0]
+  const codPayments = payments.filter((payment) => payment.provider === 'COD')
+  if (codPayments.length > 1) throw checkoutError('This checkout key is already associated with another payment', 409)
+  const payment = codPayments[0]
   if (!payment) return null
   if (payment.provider !== 'COD'
     || payment.status !== 'PENDING_COLLECTION'
@@ -984,7 +1093,6 @@ export const createCodOrder = async (req, res, next) => {
       await lockCustomerCheckout(tx, req)
       const existingPayment = await findExistingCodPayment(tx, req, idempotencyKey, fingerprint)
       if (existingPayment) return { ...existingPayment, created: false }
-      await assertNoUnresolvedCheckoutPayment(tx, req)
       const existingOrder = await tx.order.findUnique({
         where: { userId_storeId_idempotencyKey: { userId: req.user.id, storeId: req.store.id, idempotencyKey } },
         select: { id: true },
@@ -992,6 +1100,15 @@ export const createCodOrder = async (req, res, next) => {
       if (existingOrder) throw checkoutError('This checkout key is already associated with another order', 409)
 
       const resolvedItems = await resolveCodCheckoutItems(tx, req, items)
+      const checkoutCart = { id: null, items: resolvedItems }
+      const checkoutTotals = await calculateTotalsForCart(tx, req, checkoutCart, req.body?.couponCode)
+      const reconciledPaymentIds = await reconcileRazorpayPaymentsForCod(tx, req, idempotencyKey, {
+        items: resolvedItems,
+        totals: checkoutTotals,
+        shippingAddress,
+        billingAddress,
+      })
+      await assertNoUnresolvedCheckoutPayment(tx, req, null, reconciledPaymentIds)
       const cart = await ensureCart(tx, req)
       await tx.cartItem.deleteMany({ where: { cartId: cart.id } })
       await tx.cartItem.createMany({
